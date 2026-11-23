@@ -22,8 +22,9 @@ import {
   MemberLeftNotificationBody,
   RoomLeftNotificationBody,
   GetRoomMembersResponse,
+  CreateRoomRequest,
 } from "./generatedTypes.js";
-import type { MessageInfo, RoomInfo, RoomDetail, SendMessageResult, UserProperties, UserStatus, ChatConversation, RoomMember, MessageContent, DereferenceRequest, DereferenceResult, EditMessageRequest } from "./models.js";
+import type { MessageInfo, RoomInfo, RoomDetail, SendMessageResult, UserProperties, UserStatus, ChatConversation, RoomMember, MessageContent, DereferenceRequest, DereferenceResult, EditMessageRequest, EditMessageResult, CreateConversationResult, RoomSnapshot } from "./models.js";
 import type {
   ChatMessage,
   OnMemberJoinedArgs,
@@ -32,12 +33,16 @@ import type {
   OnMessageUpdatedArgs,
   OnUserStatusUpdatedArgs,
   OnRoomJoinedArgs,
+  OnRoomUpdatedArgs,
+  OnConversationCreatedArgs,
+  OnConversationUpdatedArgs,
   OnRoomLeftArgs,
   OnStartedArgs,
   OnStoppedArgs,
 } from "./events.js";
 import type {
   ListRoomMessagesOptions,
+  ListConversationMessagesOptions,
   OperationOptions,
   StartOptions,
   GetCurrentUserPropertiesOptions,
@@ -49,6 +54,7 @@ import type {
   SubscribeUserStatusOptions,
   UnsubscribeUserStatusOptions,
   GetRoomDetailOptions,
+  RefreshRoomOptions,
   GetRoomMembersOptions,
   LeaveRoomOptions,
   CreateRoomOptions,
@@ -294,6 +300,23 @@ class ChatClient {
           this._rooms.set(roomInfo.roomId, roomInfo);
           const event: OnRoomJoinedArgs = { room: roomInfo };
           this._emitter.emit("room-joined", event);
+          break;
+        }
+        case "RoomUpdated": {
+          const room = { ...data.body };
+          const cachedRoom = this._rooms.get(room.roomId);
+          if (cachedRoom) this._rooms.set(room.roomId, { ...cachedRoom, ...room });
+          const event: OnRoomUpdatedArgs = { room };
+          this._emitter.emit("room-updated", event);
+          break;
+        }
+        case "ConversationCreated":
+        case "ConversationUpdated": {
+          const event: OnConversationCreatedArgs | OnConversationUpdatedArgs = { ...data.body };
+          const roomId = event.conversation.roomId;
+          const cachedRoom = roomId ? this._rooms.get(roomId) : undefined;
+          if (cachedRoom) this._rooms.set(cachedRoom.roomId, { ...cachedRoom, etag: event.roomEtag });
+          this._emitter.emit(type === "ConversationCreated" ? "conversation-created" : "conversation-updated", event);
           break;
         }
         case "RoomMemberJoined": {
@@ -618,13 +641,14 @@ class ChatClient {
       logger.warning(
         `Failed to find roomId for conversationId ${conversationId} when sending message; skipping local sender-echo emit.`,
       );
-      return { messageId: msgId };
+      return { messageId: msgId, etag: resp.etag };
     }
     // sender won't receive conversation message via notification mechanism, so emit event here
     const event: OnMessageArgs = {
       roomId,
       message: {
         messageId: msgId,
+        etag: resp.etag,
         createdBy: this.userId,
         messageBodyType: "Inline",
         content: {
@@ -635,7 +659,7 @@ class ChatClient {
       },
     };
     this._emitter.emit("message", event);
-    return { messageId: msgId };
+    return { messageId: msgId, etag: resp.etag };
   }
 
   /**
@@ -647,7 +671,7 @@ class ChatClient {
    * @param roomId - Target room.
    * @param message - Message text to send.
    * @param options - Optional `{ mentions, replyTo, abortSignal }`.
-   * @returns A {@link SendMessageResult} with the service-assigned `messageId`.
+   * @returns A {@link SendMessageResult} with the service-assigned `messageId` and initial `etag`.
    */
   public async sendToRoom(roomId: string, message: string, options?: SendToRoomOptions): Promise<SendMessageResult> {
     this.ensureStarted();
@@ -669,7 +693,7 @@ class ChatClient {
    * @param conversation - Conversation ID, room/topic IDs, or room ID for the default topic.
    * @param content - Exactly one of text, binary, or a non-empty items array.
    * @param options - Optional mentions, replyTo, metadata and cancellation token.
-   * @returns The service-assigned message ID.
+   * @returns The service-assigned message ID and initial etag.
    */
   public async sendMessage(
     conversation: ChatConversation,
@@ -692,15 +716,15 @@ class ChatClient {
       || /^c\.([^.]+)\.[^.]+$/.exec(conversation.conversationId ?? "")?.[1];
     if (!roomId) {
       logger.warning("SendMessage succeeded without a resolvable room ID; skipping local sender echo.");
-      return { messageId: response.id };
+      return { messageId: response.id, etag: response.etag };
     }
     const event: OnMessageArgs = {
       roomId,
       conversation: { ...conversation, roomId },
-      message: { messageId: response.id, createdBy: this.userId, content, ...properties },
+      message: { messageId: response.id, etag: response.etag, createdBy: this.userId, content, ...properties },
     };
     this._emitter.emit("message", event);
-    return { messageId: response.id };
+    return { messageId: response.id, etag: response.etag };
   }
 
   /**
@@ -739,14 +763,16 @@ class ChatClient {
    * Requires current room membership and `room.publish_message`. Content is
    * replaced completely; omitted mentions, replyTo and metadata are preserved.
    * The service sends `"message-updated"` to the room, including this connection.
-   * No local echo is synthesized; use the notification's new etag for later edits.
+   * No local echo is synthesized. The returned etag can be used for later edits,
+   * but may become stale after a subsequent update.
    *
    * @param request - Message identity, etag, replacement content and optional field updates.
    * @param options - Optional cancellation token.
+   * @returns The etag of the message version produced by this edit.
    */
-  public async editMessage(request: EditMessageRequest, options?: EditMessageOptions): Promise<void> {
+  public async editMessage(request: EditMessageRequest, options?: EditMessageOptions): Promise<EditMessageResult> {
     this.ensureStarted();
-    await this.invokeWithReturnType<void>(
+    const response = await this.invokeWithReturnType<EditMessageResult>(
       INVOCATION_NAME.EDIT_MESSAGE,
       {
         conversation: request.conversation,
@@ -760,12 +786,16 @@ class ChatClient {
       "json",
       options,
     );
+    if (!response || typeof response.etag !== "string" || response.etag.length === 0) {
+      throw new ChatError("EditMessage returned an invalid etag.", ERRORS.InvalidServerResponse);
+    }
+    return { etag: response.etag };
   }
 
   // Internal: fetch a room's full wire shape (including its conversation id)
-  // to populate the local cache. Public callers go through getRoomDetail().
-  private async fetchRoomDetail(roomId: string, options?: GetRoomDetailOptions): Promise<WireRoomInfoWithMembers> {
-    return this.invokeWithReturnType<WireRoomInfoWithMembers>(
+  // to populate the local cache. Public reads use getRoomDetail() or refreshRoom().
+  private async fetchRoomDetail(roomId: string, options?: GetRoomDetailOptions): Promise<WireRoomInfo> {
+    return this.invokeWithReturnType<WireRoomInfo>(
       INVOCATION_NAME.GET_ROOM,
       { id: roomId, withMembers: options?.withMembers ?? false },
       "json",
@@ -784,6 +814,37 @@ class ChatClient {
   public async getRoomDetail(roomId: string, options?: GetRoomDetailOptions): Promise<RoomDetail> {
     this.ensureStarted();
     return this.fetchRoomDetail(roomId, options);
+  }
+
+  /**
+   * Reload a canonical room snapshot and its etag without retrying any write.
+   *
+   * Use after RoomETagMismatch or an uncertain write outcome. Only an existing
+   * cache entry unchanged since this read began is refreshed. Concurrent room
+   * events, another refresh, leaving or restarting prevent cache replacement;
+   * the returned snapshot still describes the service read and may be stale.
+   * Unknown rooms are not added, and no room event is synthesized.
+   *
+   * @param roomId - The room whose canonical state to reload.
+   * @param options - Optional member retrieval and cancellation token.
+   * @returns The fetched room snapshot, including its etag and default conversation.
+   */
+  public async refreshRoom(roomId: string, options?: RefreshRoomOptions): Promise<RoomSnapshot> {
+    this.ensureStarted();
+    const cachedRoom = this._rooms.get(roomId);
+    const snapshot = await this.fetchRoomDetail(roomId, options);
+    if (!snapshot || snapshot.roomId !== roomId
+      || typeof snapshot.etag !== "string" || snapshot.etag.length === 0
+      || typeof snapshot.defaultConversationId !== "string" || snapshot.defaultConversationId.length === 0) {
+      throw new ChatError("GetRoom returned an invalid room snapshot.", ERRORS.InvalidServerResponse);
+    }
+    if (cachedRoom && this._rooms.get(roomId) === cachedRoom) {
+      this._rooms.set(roomId, {
+        ...snapshot,
+        ...(snapshot.members === undefined && cachedRoom.members !== undefined ? { members: cachedRoom.members } : {}),
+      });
+    }
+    return snapshot;
   }
 
   /**
@@ -807,25 +868,24 @@ class ChatClient {
    * Create a room and its initial members. The current user is always
    * included in the resulting member list.
    *
-   * @param title - Display title for the room.
+   * @param title - Optional display title, at most 256 UTF-16 code units.
    * @param members - Other user ids to invite. The caller is added
    *   automatically; duplicates are de-duplicated.
-   * @param options - Optional `{ roomId, abortSignal }`. Pass `roomId`
-   *   to choose an id explicitly; omit to let the service assign one.
+   * @param options - Optional room ID, initial properties and cancellation token.
+   *   Omitted or null properties create a room without properties.
    */
   public async createRoom(
-    title: string,
-    members: string[],
+    title?: string,
+    members: string[] = [],
     options?: CreateRoomOptions,
   ): Promise<RoomDetail> {
     this.ensureStarted();
-    let roomDetails = {
-      title: title,
+    const roomDetails: CreateRoomRequest = {
+      ...(title !== undefined ? { title } : {}),
       members: [...new Set([...members, this.userId])], // deduplicate and add self
-    } as any;
-    if (options?.roomId) {
-      roomDetails = { ...roomDetails, roomId: options.roomId };
-    }
+      ...(options?.roomId !== undefined ? { roomId: options.roomId } : {}),
+      ...(options?.properties !== undefined ? { properties: options.properties } : {}),
+    };
     const roomInfo = await this.invokeWithReturnType<WireRoomInfoWithMembers>(
       INVOCATION_NAME.CREATE_ROOM,
       roomDetails,
@@ -846,19 +906,27 @@ class ChatClient {
    *
    * @param roomId - The room in which to create the conversation.
    * @param options - Optional title and cancellation token.
-   * @returns The created conversation's room, topic, and conversation IDs.
+   * @returns The created conversation and the room etag after creation.
    */
   public async createConversation(
     roomId: string,
     options?: CreateConversationOptions,
-  ): Promise<ChatConversation> {
+  ): Promise<CreateConversationResult> {
     this.ensureStarted();
-    return this.invokeWithReturnType<ChatConversation>(
+    const response = await this.invokeWithReturnType<CreateConversationResult>(
       INVOCATION_NAME.CREATE_CONVERSATION,
       { roomId, ...(options?.title !== undefined ? { title: options.title } : {}) },
       "json",
       options,
     );
+    if (!response || !response.conversation
+      || typeof response.conversation.roomId !== "string" || response.conversation.roomId.length === 0
+      || typeof response.conversation.topicId !== "string" || response.conversation.topicId.length === 0
+      || typeof response.conversation.conversationId !== "string" || response.conversation.conversationId.length === 0
+      || typeof response.roomEtag !== "string" || response.roomEtag.length === 0) {
+      throw new ChatError("CreateConversation returned an invalid conversation or room etag.", ERRORS.InvalidServerResponse);
+    }
+    return { conversation: response.conversation, roomEtag: response.roomEtag };
   }
 
   /**
@@ -971,9 +1039,29 @@ class ChatClient {
       throw new ChatError(`Failed to listRoomMessages, not found roomId ${roomId}`, ERRORS.UnknownRoom);
     }
 
+    return this.listConversationMessages({ conversationId }, options);
+  }
+
+  /**
+   * List messages in an explicitly addressed conversation with automatic paging.
+   *
+   * Accepts conversationId, roomId/topicId, or roomId for the default topic.
+   * The service validates matching IDs, room membership and history permission;
+   * the room need not be present in the local cache. Uses the same message
+   * decoding and empty-result behavior as listRoomMessages.
+   *
+   * @param conversation - The conversation whose history to query.
+   * @param options - Exclusive message ID bounds, page size and cancellation token.
+   * @returns A paged iterator; byPage can override maxPageSize.
+   */
+  public listConversationMessages(
+    conversation: ChatConversation,
+    options?: ListConversationMessagesOptions,
+  ): PagedAsyncIterableIterator<ChatMessage> {
+    this.ensureStarted();
     const defaultPageSize = options?.maxPageSize ?? 100;
     const firstPageLink: MessageRangeQuery = {
-      conversation: { conversationId },
+      conversation: { ...conversation },
       start: options?.startId ?? null,
       end: options?.endId ?? null,
       maxCount: defaultPageSize,
@@ -1067,6 +1155,12 @@ class ChatClient {
   public on(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
   /** Subscribe to the `room-joined` event, fired when this client joins a room. */
   public on(event: "room-joined", listener: (e: OnRoomJoinedArgs) => void): void;
+  /** Subscribe to canonical room snapshots; cached rooms are updated before listeners run. */
+  public on(event: "room-updated", listener: (e: OnRoomUpdatedArgs) => void): void;
+  /** Subscribe to service conversation creation notifications; chat excludes the invoking connection. */
+  public on(event: "conversation-created", listener: (e: OnConversationCreatedArgs) => void): void;
+  /** Subscribe to REST conversation updates, archiving and soft-deletion notifications. */
+  public on(event: "conversation-updated", listener: (e: OnConversationUpdatedArgs) => void): void;
   /** Subscribe to the `room-left` event, fired when this client leaves a room. */
   public on(event: "room-left", listener: (e: OnRoomLeftArgs) => void): void;
   /** Subscribe to the `member-joined` event, fired when another user joins a room this client is in. */
@@ -1089,6 +1183,12 @@ class ChatClient {
   public off(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
   /** Remove a `room-joined` listener previously registered with `on()`. */
   public off(event: "room-joined", listener: (e: OnRoomJoinedArgs) => void): void;
+  /** Remove a `room-updated` listener previously registered with `on()`. */
+  public off(event: "room-updated", listener: (e: OnRoomUpdatedArgs) => void): void;
+  /** Remove a `conversation-created` listener previously registered with `on()`. */
+  public off(event: "conversation-created", listener: (e: OnConversationCreatedArgs) => void): void;
+  /** Remove a `conversation-updated` listener previously registered with `on()`. */
+  public off(event: "conversation-updated", listener: (e: OnConversationUpdatedArgs) => void): void;
   /** Remove a `room-left` listener previously registered with `on()`. */
   public off(event: "room-left", listener: (e: OnRoomLeftArgs) => void): void;
   /** Remove a `member-joined` listener previously registered with `on()`. */
@@ -1134,10 +1234,11 @@ class ChatClient {
       ? {
           previousState: {
             userId: this.userId,
-            rooms: this.rooms.map(({ roomId, title, properties }) => ({
+            rooms: this.rooms.map(({ roomId, title, properties, etag }) => ({
               roomId,
               title,
               properties: properties ? { ...properties } : properties,
+              ...(etag !== undefined ? { etag } : {}),
             })),
           },
         }

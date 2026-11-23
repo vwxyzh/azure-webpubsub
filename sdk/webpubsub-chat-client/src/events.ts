@@ -78,6 +78,43 @@ export interface OnRoomJoinedArgs {
   room: RoomInfo;
 }
 
+/** Argument of `"room-updated"`, carrying a complete canonical room snapshot. */
+export interface OnRoomUpdatedArgs {
+  /** Updated room; null properties mean none are set, not an omitted patch. */
+  room: RoomInfo & {
+    /** Canonical room version after the write; opaque and not sortable. */
+    etag: string;
+    /** Default conversation identity. */
+    defaultConversationId: string;
+    /** Complete replacement properties, or null when cleared. */
+    properties: Record<string, unknown> | null;
+  };
+}
+
+/** Argument of `"conversation-created"` after chat or REST creates a conversation. */
+export interface OnConversationCreatedArgs {
+  /** The newly created conversation. */
+  conversation: ChatConversation;
+  /** The stored conversation title. */
+  title: string;
+  /** Initial conversation state. */
+  state: "Normal";
+  /** Canonical room version after creation; opaque and not sortable. */
+  roomEtag: string;
+}
+
+/** Argument of `"conversation-updated"` after a REST conversation change. */
+export interface OnConversationUpdatedArgs {
+  /** The changed conversation. */
+  conversation: ChatConversation;
+  /** The stored conversation title. */
+  title: string;
+  /** Current state, including archiving and soft deletion. */
+  state: "Normal" | "Archived" | "SoftDeleted";
+  /** Canonical room version after the change; opaque and not sortable. */
+  roomEtag: string;
+}
+
 /** Argument of the `"room-left"` event listener. Fired when the current client leaves a room. */
 export interface OnRoomLeftArgs {
   /** Id of the room that was left. */

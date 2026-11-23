@@ -38,10 +38,10 @@ export class ChatClient {
     addCodec(codec: MessageCodec): void;
     addUserToRoom(roomId: string, userId: string, options?: AddUserToRoomOptions): Promise<void>;
     clearCodec(): void;
-    createConversation(roomId: string, options?: CreateConversationOptions): Promise<ChatConversation>;
-    createRoom(title: string, members: string[], options?: CreateRoomOptions): Promise<RoomDetail>;
+    createConversation(roomId: string, options?: CreateConversationOptions): Promise<CreateConversationResult>;
+    createRoom(title?: string, members?: string[], options?: CreateRoomOptions): Promise<RoomDetail>;
     dereference(request: DereferenceRequest, options?: DereferenceOptions): Promise<DereferenceResult>;
-    editMessage(request: EditMessageRequest, options?: EditMessageOptions): Promise<void>;
+    editMessage(request: EditMessageRequest, options?: EditMessageOptions): Promise<EditMessageResult>;
     getCurrentUserProperties(options?: GetCurrentUserPropertiesOptions): Promise<UserProperties>;
     getCurrentUserStatus(options?: GetCurrentUserStatusOptions): Promise<UserStatus>;
     getRoomDetail(roomId: string, options?: GetRoomDetailOptions): Promise<RoomDetail>;
@@ -50,6 +50,7 @@ export class ChatClient {
     getUserStatus(userId: string, options?: GetUserStatusOptions): Promise<UserStatus>;
     hasJoinedRoom(roomId: string): boolean;
     leaveRoom(roomId: string, options?: LeaveRoomOptions): Promise<void>;
+    listConversationMessages(conversation: ChatConversation, options?: ListConversationMessagesOptions): PagedAsyncIterableIterator<ChatMessage>;
     listRoomMessages(roomId: string, options?: ListRoomMessagesOptions): PagedAsyncIterableIterator<ChatMessage>;
     off(event: "started", listener: (e: OnStartedArgs) => void): void;
     off(event: "stopped", listener: (e: OnStoppedArgs) => void): void;
@@ -57,6 +58,9 @@ export class ChatClient {
     off(event: "message-updated", listener: (e: OnMessageUpdatedArgs) => void): void;
     off(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
     off(event: "room-joined", listener: (e: OnRoomJoinedArgs) => void): void;
+    off(event: "room-updated", listener: (e: OnRoomUpdatedArgs) => void): void;
+    off(event: "conversation-created", listener: (e: OnConversationCreatedArgs) => void): void;
+    off(event: "conversation-updated", listener: (e: OnConversationUpdatedArgs) => void): void;
     off(event: "room-left", listener: (e: OnRoomLeftArgs) => void): void;
     off(event: "member-joined", listener: (e: OnMemberJoinedArgs) => void): void;
     off(event: "member-left", listener: (e: OnMemberLeftArgs) => void): void;
@@ -66,9 +70,13 @@ export class ChatClient {
     on(event: "message-updated", listener: (e: OnMessageUpdatedArgs) => void): void;
     on(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
     on(event: "room-joined", listener: (e: OnRoomJoinedArgs) => void): void;
+    on(event: "room-updated", listener: (e: OnRoomUpdatedArgs) => void): void;
+    on(event: "conversation-created", listener: (e: OnConversationCreatedArgs) => void): void;
+    on(event: "conversation-updated", listener: (e: OnConversationUpdatedArgs) => void): void;
     on(event: "room-left", listener: (e: OnRoomLeftArgs) => void): void;
     on(event: "member-joined", listener: (e: OnMemberJoinedArgs) => void): void;
     on(event: "member-left", listener: (e: OnMemberLeftArgs) => void): void;
+    refreshRoom(roomId: string, options?: RefreshRoomOptions): Promise<RoomSnapshot>;
     removeUserFromRoom(roomId: string, userId: string, options?: RemoveUserFromRoomOptions): Promise<void>;
     get rooms(): RoomInfo[];
     sendMessage(conversation: ChatConversation, content: MessageContent, options?: SendMessageOptions): Promise<SendMessageResult>;
@@ -120,7 +128,14 @@ export interface CreateConversationOptions extends OperationOptions {
 }
 
 // @public
+export interface CreateConversationResult {
+    conversation: ChatConversation;
+    roomEtag: string;
+}
+
+// @public
 export interface CreateRoomOptions extends OperationOptions {
+    properties?: Record<string, unknown> | null;
     roomId?: string;
 }
 
@@ -167,6 +182,11 @@ export interface EditMessageRequest {
 }
 
 // @public
+export interface EditMessageResult {
+    etag: string;
+}
+
+// @public
 export interface GetCurrentUserPropertiesOptions extends OperationOptions {
 }
 
@@ -206,10 +226,14 @@ export interface LeaveRoomOptions extends OperationOptions {
 }
 
 // @public
-export interface ListRoomMessagesOptions extends OperationOptions {
+export interface ListConversationMessagesOptions extends OperationOptions {
     endId?: string;
     maxPageSize?: number;
     startId?: string;
+}
+
+// @public
+export interface ListRoomMessagesOptions extends ListConversationMessagesOptions {
 }
 
 // @public
@@ -291,6 +315,22 @@ export interface MessageInfo {
 }
 
 // @public
+export interface OnConversationCreatedArgs {
+    conversation: ChatConversation;
+    roomEtag: string;
+    state: "Normal";
+    title: string;
+}
+
+// @public
+export interface OnConversationUpdatedArgs {
+    conversation: ChatConversation;
+    roomEtag: string;
+    state: "Normal" | "Archived" | "SoftDeleted";
+    title: string;
+}
+
+// @public
 export interface OnMemberJoinedArgs {
     roomId: string;
     title: string;
@@ -328,6 +368,15 @@ export interface OnRoomLeftArgs {
 }
 
 // @public
+export interface OnRoomUpdatedArgs {
+    room: RoomInfo & {
+        etag: string;
+        defaultConversationId: string;
+        properties: Record<string, unknown> | null;
+    };
+}
+
+// @public
 export interface OnStartedArgs {
     userId: string;
 }
@@ -349,6 +398,10 @@ export interface OperationOptions {
 }
 
 // @public
+export interface RefreshRoomOptions extends GetRoomDetailOptions {
+}
+
+// @public
 export interface RemoveUserFromRoomOptions extends OperationOptions {
 }
 
@@ -359,6 +412,7 @@ export interface RoomDetail extends RoomInfo {
 
 // @public
 export interface RoomInfo {
+    etag?: string;
     properties?: Record<string, unknown> | null;
     roomId: string;
     title: string;
@@ -371,12 +425,19 @@ export interface RoomMember {
 }
 
 // @public
+export interface RoomSnapshot extends RoomDetail {
+    defaultConversationId: string;
+    etag: string;
+}
+
+// @public
 export interface SendMessageOptions extends SendToRoomOptions {
     metadata?: Record<string, string> | null;
 }
 
 // @public
 export interface SendMessageResult {
+    etag: string;
     messageId: string;
 }
 
@@ -408,7 +469,9 @@ export interface UnsubscribeUserStatusOptions extends OperationOptions {
 
 // @public
 export interface UserProfile {
+    properties?: UserProperties;
     roomIds?: string[];
+    status?: NonNullable<UserStatus>;
     userId: string;
 }
 

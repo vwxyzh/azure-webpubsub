@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { InvocationError, type WebPubSubClientCredential, type WebPubSubDataType, type GroupStream, type GroupStreamMessage } from "@azure/web-pubsub-client";
 import { ChatClient, ChatError } from "../src/chatClient.js";
-import type { UserProperties, UserStatus, OnUserStatusUpdatedArgs, ChatConversation, CreateConversationOptions, RoomMember, MessageContent, SendMessageOptions, DereferenceRequest, DereferenceResult, EditMessageRequest, OnMessageUpdatedArgs } from "../src/index.js";
+import type { UserProperties, UserStatus, OnUserStatusUpdatedArgs, ChatConversation, CreateConversationOptions, CreateRoomOptions, RoomMember, MessageContent, SendMessageOptions, DereferenceRequest, DereferenceResult, EditMessageRequest, OnMessageUpdatedArgs } from "../src/index.js";
 import { INVOCATION_NAME } from "../src/constant.js";
-import type { OnMessageArgs, OnStoppedArgs, OnRoomLeftArgs } from "../src/events.js";
-import type { MessageInfo, MessageRangeQuery, RoomInfoWithMembers, UserProfile } from "../src/generatedTypes.js";
+import type { OnMessageArgs, OnStoppedArgs, OnRoomLeftArgs, OnRoomUpdatedArgs, OnConversationCreatedArgs, OnConversationUpdatedArgs } from "../src/events.js";
+import type { MessageInfo, MessageRangeQuery, RoomInfo as WireRoomInfo, RoomInfoWithMembers, UserProfile, QueryMessageHistoryResponse } from "../src/generatedTypes.js";
 import type { OperationOptions, SendToRoomOptions } from "../src/options.js";
 
 /**
@@ -33,12 +33,21 @@ class FakeWebPubSubClient {
   public startCalls = 0;
   public stopCalls = 0;
   public loginResponse: UserProfile = { userId: "alice", roomIds: [], conversationIds: [] };
-  public roomResponses = new Map<string, RoomInfoWithMembers>();
-  public messageResponses: Array<{ messages: MessageInfo[]; nextQuery: MessageRangeQuery | null }> = [];
-  public messageQueries: MessageRangeQuery[] = [];
+  public roomResponses = new Map<string, WireRoomInfo>();
+  public getRoomCalls: Array<{ payload: unknown; options?: OperationOptions }> = [];
+  public captureRoomBeforeDelay = false;
+  public createRoomResponse: RoomInfoWithMembers = {
+    roomId: "room1", etag: "created-room-etag", title: "Created room",
+    defaultConversationId: "c.room1.topic1", members: ["alice", "bob"],
+  };
+  public createRoomError?: Error;
+  public createRoomCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
   public getRoomStarted?: Deferred<void>;
   public getRoomDelay?: Deferred<void>;
   public getRoomError?: Error;
+  public historyResponses: QueryMessageHistoryResponse[] = [];
+  public historyError?: Error;
+  public historyCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
   public roomMembers: RoomMember[] = [];
   public getRoomMembersError?: Error;
   public leaveRoomError?: Error;
@@ -55,13 +64,14 @@ class FakeWebPubSubClient {
   }> = [];
   public stopDelay?: Deferred<void>;
   public sendCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
-  public sendMessageResponse: unknown = { id: "full-message-id" };
+  public sendMessageResponse: unknown = { id: "full-message-id", etag: "full-message-etag" };
   public sendMessageError?: Error;
   public sendMessageCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
   public dereferenceResponse: DereferenceResult = {};
   public dereferenceError?: Error;
   public dereferenceCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
   public editMessageError?: Error;
+  public editMessageResponse: unknown = { etag: "edited-message-etag" };
   public editMessageCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
   public userPropertiesResponse: UserProperties = {};
   public userPropertiesError?: Error;
@@ -73,8 +83,9 @@ class FakeWebPubSubClient {
   }> = [];
   public userStatusResponse: UserStatus = null;
   public userStatusError?: Error;
-  public createConversationResponse: ChatConversation = {
-    roomId: "room1", topicId: "topic1", conversationId: "c.room1.topic1",
+  public createConversationResponse: unknown = {
+    conversation: { roomId: "room1", topicId: "topic1", conversationId: "c.room1.topic1" },
+    roomEtag: "room-after-creation",
   };
   public createConversationError?: Error;
   public createConversationCalls: Array<{
@@ -144,10 +155,24 @@ class FakeWebPubSubClient {
       return { data: this.loginResponse };
     }
 
+    if (eventName === INVOCATION_NAME.CREATE_ROOM) {
+      this.createRoomCalls.push({ payload, dataType, options });
+      if (this.createRoomError) throw this.createRoomError;
+      return { data: this.createRoomResponse };
+    }
+
+    if (eventName === INVOCATION_NAME.LIST_MESSAGES) {
+      this.historyCalls.push({ payload, dataType, options });
+      if (this.historyError) throw this.historyError;
+      const response = this.historyResponses.shift();
+      assert.ok(response, "Unexpected history query");
+      return { data: response };
+    }
+
     if (eventName === INVOCATION_NAME.EDIT_MESSAGE) {
       this.editMessageCalls.push({ payload, dataType, options });
       if (this.editMessageError) throw this.editMessageError;
-      return { data: {} };
+      return { data: this.editMessageResponse };
     }
 
     if (eventName === INVOCATION_NAME.DEREFERENCE) {
@@ -205,6 +230,8 @@ class FakeWebPubSubClient {
     }
 
     if (eventName === INVOCATION_NAME.GET_ROOM) {
+      this.getRoomCalls.push({ payload, options });
+      const captured = this.roomResponses.get(payload.id);
       this.getRoomStarted?.resolve();
       if (this.getRoomDelay) {
         await this.getRoomDelay.promise;
@@ -214,7 +241,7 @@ class FakeWebPubSubClient {
       }
 
       const roomId = payload.id as string;
-      const roomInfo = this.roomResponses.get(roomId) ?? {
+      const roomInfo = (this.captureRoomBeforeDelay ? captured : this.roomResponses.get(roomId)) ?? {
         roomId,
         title: roomId,
         defaultConversationId: `conversation-${roomId}`,
@@ -225,12 +252,7 @@ class FakeWebPubSubClient {
 
     if (eventName === INVOCATION_NAME.SEND_TEXT_MESSAGE) {
       this.sendCalls.push({ payload, dataType, options });
-      return { data: { id: "sent-message-id" } };
-    }
-
-    if (eventName === INVOCATION_NAME.LIST_MESSAGES) {
-      this.messageQueries.push(payload);
-      return { data: this.messageResponses.shift() ?? { messages: [], nextQuery: null } };
+      return { data: { id: "sent-message-id", etag: "text-message-etag" } };
     }
 
     throw new Error(`Unexpected invocation: ${eventName}`);
@@ -268,6 +290,27 @@ class FakeWebPubSubClient {
     });
   }
 
+  public emitRoomUpdated(
+    room: OnRoomUpdatedArgs["room"],
+    route: "server-message" | "group-message" = "group-message",
+  ): void {
+    this.emitter.emit(route, { message: { data: { notificationType: "RoomUpdated", body: room } } });
+  }
+
+  public emitConversationCreated(
+    body: OnConversationCreatedArgs,
+    route: "server-message" | "group-message" = "group-message",
+  ): void {
+    this.emitter.emit(route, { message: { data: { notificationType: "ConversationCreated", body } } });
+  }
+
+  public emitConversationUpdated(
+    body: OnConversationUpdatedArgs,
+    route: "server-message" | "group-message" = "group-message",
+  ): void {
+    this.emitter.emit(route, { message: { data: { notificationType: "ConversationUpdated", body } } });
+  }
+
   public emitMessageCreated(conversation: ChatConversation, content: MessageContent): void {
     this.emitter.emit("group-message", {
       message: { data: {
@@ -301,6 +344,7 @@ function createClient(fakeClient: FakeWebPubSubClient): ChatClient {
 test("listRoomMessages completes item iteration for empty history", async () => {
   const fakeClient = new FakeWebPubSubClient();
   fakeClient.loginResponse.roomIds = ["room1"];
+  fakeClient.historyResponses = Array.from({ length: 3 }, () => ({ messages: [], nextQuery: null }));
   const client = createClient(fakeClient);
   await client.start();
   try {
@@ -334,7 +378,7 @@ test("listRoomMessages follows a continuation after an empty page", async () => 
     messageBodyType: "Inline",
     content: { text: "Earlier message" },
   };
-  fakeClient.messageResponses = [
+  fakeClient.historyResponses = [
     { messages: [], nextQuery },
     { messages: [message], nextQuery: null },
   ];
@@ -346,7 +390,7 @@ test("listRoomMessages follows a continuation after an empty page", async () => 
       messages.push(item);
     }
     assert.deepEqual(messages, [message]);
-    assert.deepEqual(fakeClient.messageQueries[1], nextQuery);
+    assert.deepEqual(fakeClient.historyCalls[1]?.payload, nextQuery);
   } finally {
     await client.stop();
   }
@@ -591,12 +635,78 @@ test("user status operations preserve service error codes and transport failures
   await client.stop();
 });
 
+test("createRoom forwards omitted, null, empty and nested properties while preserving positional calls", async () => {
+  const cases: Array<{ title?: string; options?: CreateRoomOptions; expected: Record<string, unknown> }> = [
+    { title: "Legacy room", expected: { title: "Legacy room" } },
+    { expected: {} },
+    { title: "", options: { properties: null }, expected: { title: "", properties: null } },
+    { options: { properties: {} }, expected: { properties: {} } },
+    {
+      options: {
+        roomId: "chosen-room", properties: { code: "data", nested: { list: [1, true, null], empty: {} } },
+        abortSignal: new AbortController().signal,
+      },
+      expected: { roomId: "chosen-room", properties: { code: "data", nested: { list: [1, true, null], empty: {} } } },
+    },
+    { options: { roomId: "" }, expected: { roomId: "" } },
+  ];
+  for (const { title, options, expected } of cases) {
+    const fakeClient = new FakeWebPubSubClient();
+    const client = createClient(fakeClient);
+    await client.start();
+    const joined: string[] = [];
+    client.on("room-joined", ({ room }) => {
+      assert.equal(client.hasJoinedRoom(room.roomId), true);
+      joined.push(room.roomId);
+    });
+    try {
+      assert.deepEqual(await client.createRoom(title, ["bob", "alice", "bob"], options), fakeClient.createRoomResponse);
+      assert.deepEqual(fakeClient.createRoomCalls[0]?.payload, { ...expected, members: ["bob", "alice"] });
+      assert.equal(fakeClient.createRoomCalls[0]?.dataType, "json");
+      assert.equal(fakeClient.createRoomCalls[0]?.options?.abortSignal, options?.abortSignal);
+      assert.deepEqual(client.rooms, [fakeClient.createRoomResponse]);
+      assert.deepEqual(joined, ["room1"]);
+    } finally {
+      await client.stop();
+    }
+  }
+});
+
+test("createRoom permits no arguments and preserves service failures without adding a room", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  await assert.rejects(() => client.createRoom(),
+    (error: unknown) => error instanceof ChatError && error.code === "NotStarted");
+  assert.equal(fakeClient.createRoomCalls.length, 0);
+  await client.start();
+  const joined: string[] = [];
+  client.on("room-joined", ({ room }) => joined.push(room.roomId));
+  try {
+    for (const code of ["InvalidRequest", "RoomAlreadyExists"]) {
+      fakeClient.createRoomError = new InvocationError("Cannot create room", {
+        invocationId: "create-room-test", errorDetail: { name: code, message: "Cannot create room" },
+      });
+      await assert.rejects(() => client.createRoom(undefined, [], { properties: {} }),
+        (error: unknown) => error instanceof ChatError && error.code === code);
+    }
+    assert.deepEqual(client.rooms, []);
+    assert.deepEqual(joined, []);
+    fakeClient.createRoomError = undefined;
+    await client.createRoom();
+    assert.deepEqual(fakeClient.createRoomCalls.at(-1)?.payload, { members: ["alice"] });
+  } finally {
+    await client.stop();
+  }
+});
+
 test("createConversation forwards optional titles and cancellation without changing the default conversation", async () => {
   const fakeClient = new FakeWebPubSubClient();
   fakeClient.loginResponse = { userId: "alice", roomIds: ["room1"] };
   const client = createClient(fakeClient);
   await client.start();
   const signal = new AbortController().signal;
+  const createdEvents: OnConversationCreatedArgs[] = [];
+  client.on("conversation-created", (event) => createdEvents.push(event));
   const cases: Array<CreateConversationOptions | undefined> = [
     undefined, {}, { title: "Discussion", abortSignal: signal }, { title: "" }, { title: null },
   ];
@@ -614,10 +724,17 @@ test("createConversation forwards optional titles and cancellation without chang
       { payload: { roomId: "room1", title: null }, dataType: "json" },
     ]);
     assert.equal(fakeClient.createConversationCalls[2]?.options?.abortSignal, signal);
+    const result = await client.createConversation("room1");
+    await client.sendMessage(result.conversation, { text: "Uses the returned conversation" });
+    assert.deepEqual(fakeClient.sendMessageCalls[0]?.payload, {
+      conversation: { roomId: "room1", topicId: "topic1", conversationId: "c.room1.topic1" },
+      content: { text: "Uses the returned conversation" },
+    });
     await client.sendToRoom("room1", "Still the default");
     assert.deepEqual(fakeClient.sendCalls[0]?.payload, {
       conversation: { conversationId: "conversation-room1" }, content: "Still the default",
     });
+    assert.deepEqual(createdEvents, [], "Chat creation excludes the invoking connection; do not synthesize an event");
   } finally {
     await client.stop();
   }
@@ -642,6 +759,29 @@ test("createConversation requires start and lets the service authorize rooms abs
     const transportError = new Error("Connection failed");
     fakeClient.createConversationError = transportError;
     await assert.rejects(() => client.createConversation("room1"), (error: unknown) => error === transportError);
+  } finally {
+    await client.stop();
+  }
+});
+
+test("createConversation rejects legacy or incomplete response shapes", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  await client.start();
+  const conversation = { roomId: "room1", topicId: "topic1", conversationId: "c.room1.topic1" };
+  try {
+    for (const response of [
+      null, {}, conversation, { conversation }, { conversation, roomEtag: "" },
+      { conversation, roomEtag: null }, { conversation, roomEtag: 123 },
+      { conversation: null, roomEtag: "v1" },
+      { conversation: { ...conversation, roomId: "" }, roomEtag: "v1" },
+      { conversation: { ...conversation, topicId: null }, roomEtag: "v1" },
+      { conversation: { ...conversation, conversationId: undefined }, roomEtag: "v1" },
+    ]) {
+      fakeClient.createConversationResponse = response;
+      await assert.rejects(() => client.createConversation("room1"),
+        (error: unknown) => error instanceof ChatError && error.code === "InvalidServerResponse");
+    }
   } finally {
     await client.stop();
   }
@@ -805,14 +945,16 @@ for (const { name, conversation, content, options } of fullMessageCases) {
       ...(options?.metadata !== undefined ? { metadata: options.metadata } : {}),
     };
     try {
-      assert.deepEqual(await client.sendMessage(conversation, content, options), { messageId: "full-message-id" });
+      assert.deepEqual(await client.sendMessage(conversation, content, options), {
+        messageId: "full-message-id", etag: "full-message-etag",
+      });
       assert.equal(fakeClient.sendMessageCalls.length, 1);
       assert.deepEqual(fakeClient.sendMessageCalls[0]?.payload, { conversation, content, ...properties });
       assert.equal(fakeClient.sendMessageCalls[0]?.dataType, "json");
       assert.equal(fakeClient.sendMessageCalls[0]?.options?.abortSignal, options?.abortSignal);
       assert.deepEqual(events, [{
         roomId: "room1", conversation: { ...conversation, roomId: "room1" },
-        message: { messageId: "full-message-id", createdBy: "alice", content, ...properties },
+        message: { messageId: "full-message-id", etag: "full-message-etag", createdBy: "alice", content, ...properties },
       }]);
       assert.equal(fakeClient.sendCalls.length, 0, "Full messages must not use SendTextMessage");
     } finally {
@@ -967,7 +1109,9 @@ test("editMessage preserves omitted, null and explicitly supplied fields without
     },
   ];
   try {
-    for (const request of requests) assert.equal(await client.editMessage(request, options), undefined);
+    for (const request of requests) {
+      assert.deepEqual(await client.editMessage(request, options), { etag: "edited-message-etag" });
+    }
     assert.deepEqual(fakeClient.editMessageCalls.map((call) => call.payload), requests);
     for (const call of fakeClient.editMessageCalls) {
       assert.equal(call.dataType, "json");
@@ -1001,6 +1145,12 @@ test("editMessage requires start and preserves etag, validation and transport er
     const transportError = new Error("Connection failed");
     fakeClient.editMessageError = transportError;
     await assert.rejects(() => client.editMessage(request), (error: unknown) => error === transportError);
+    fakeClient.editMessageError = undefined;
+    for (const response of [null, {}, { etag: null }, { etag: "" }, { etag: 123 }]) {
+      fakeClient.editMessageResponse = response;
+      await assert.rejects(() => client.editMessage(request),
+        (error: unknown) => error instanceof ChatError && error.code === "InvalidServerResponse");
+    }
   } finally {
     await client.stop();
   }
@@ -1135,7 +1285,7 @@ for (const { name, options, properties } of sendCases) {
 
     const result = await client.sendToRoom("room1", "Hello!", options);
 
-    assert.deepEqual(result, { messageId: "sent-message-id" });
+    assert.deepEqual(result, { messageId: "sent-message-id", etag: "text-message-etag" });
     assert.equal(fakeClient.sendCalls.length, 1);
     assert.deepEqual(fakeClient.sendCalls[0]?.payload, {
       conversation: { conversationId: "conversation-room1" },
@@ -1148,6 +1298,7 @@ for (const { name, options, properties } of sendCases) {
       roomId: "room1",
       message: {
         messageId: "sent-message-id",
+        etag: "text-message-etag",
         createdBy: "alice",
         messageBodyType: "Inline",
         content: { text: "Hello!", binary: null },
@@ -1157,6 +1308,493 @@ for (const { name, options, properties } of sendCases) {
     await client.stop();
   });
 }
+
+test("explicit conversation history forwards every addressing form without requiring the room cache", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  assert.throws(() => client.listConversationMessages({ roomId: "room1" }),
+    (error: unknown) => error instanceof ChatError && error.code === "NotStarted");
+  await client.start();
+  const signal = new AbortController().signal;
+  const addresses: ChatConversation[] = [
+    { roomId: "room1" }, { roomId: "room1", topicId: "topic2" },
+    { conversationId: "c.room1.topic2" },
+    { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" },
+  ];
+  try {
+    for (const conversation of addresses) {
+      fakeClient.historyResponses.push({ messages: [], nextQuery: null });
+      const iterator = client.listConversationMessages(conversation, {
+        startId: "1", endId: "9", maxPageSize: 3, abortSignal: signal,
+      });
+      assert.deepEqual(await iterator.next(), { value: undefined, done: true });
+      assert.deepEqual(fakeClient.historyCalls.at(-1)?.payload, {
+        conversation, start: "1", end: "9", maxCount: 3,
+      });
+      assert.equal(fakeClient.historyCalls.at(-1)?.dataType, "json");
+      assert.equal(fakeClient.historyCalls.at(-1)?.options?.abortSignal, signal);
+    }
+    fakeClient.historyResponses.push({ messages: [], nextQuery: null });
+    const pages = [];
+    for await (const page of client.listConversationMessages(addresses[0]).byPage()) pages.push(page);
+    assert.deepEqual(pages, [[]]);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+  } finally {
+    await client.stop();
+  }
+});
+
+test("explicit conversation history follows server continuation and decodes Agent messages", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  await client.start();
+  const conversation = { roomId: "room1", topicId: "topic2" };
+  const nextQuery = { conversation: { conversationId: "c.room1.topic2" }, end: "42", maxCount: 5 };
+  const agent = {
+    messageId: "42", createdBy: "agent", createdAt: "2026-11-25T00:00:00Z",
+    metadata: { codecKind: "ag-ui-codec-v1" },
+    content: { items: [{
+      type: "Text" as const, isAttachment: false, content: { text: "Hello" },
+      metadata: { custom: { "ag-ui.eventType": "text_message", "x-ms-agent-streaming-status": "completed" } },
+    }] },
+  };
+  const plain = { messageId: "41", createdBy: "bob", createdAt: agent.createdAt, content: { text: "Older" } };
+  fakeClient.historyResponses = [{ messages: [agent], nextQuery }, { messages: [plain], nextQuery: null }];
+  try {
+    const pages = [];
+    for await (const page of client.listConversationMessages(conversation, { maxPageSize: 5 }).byPage({ maxPageSize: 1 })) {
+      pages.push(page);
+    }
+    assert.deepEqual(pages.map((page) => page.map((message) => message.messageId)), [["42"], ["41"]]);
+    assert.equal(pages[0][0].decodedMessage?.codecKind, "ag-ui-codec-v1");
+    assert.equal(pages[0][0].content.items?.[0].content?.text, "Hello");
+    assert.deepEqual(fakeClient.historyCalls.map((call) => call.payload), [
+      { conversation, start: null, end: null, maxCount: 1 }, { ...nextQuery, maxCount: 1 },
+    ]);
+  } finally {
+    await client.stop();
+  }
+});
+
+test("explicit conversation history propagates service errors and retains room-wrapper cache checks", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  await client.start();
+  try {
+    assert.throws(() => client.listRoomMessages("unknown"),
+      (error: unknown) => error instanceof ChatError && error.code === "UnknownRoom");
+    assert.equal(fakeClient.historyCalls.length, 0);
+    for (const code of ["NoPermissionInRoom", "InvalidRequest"]) {
+      fakeClient.historyError = new InvocationError("Cannot query history", {
+        invocationId: "history-test", errorDetail: { name: code, message: "Cannot query history" },
+      });
+      await assert.rejects(() => client.listConversationMessages({ roomId: "room1" }).next(),
+        (error: unknown) => error instanceof ChatError && error.code === code);
+    }
+  } finally {
+    await client.stop();
+  }
+});
+
+test("history pagination preserves messages and stops at an empty final page", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  fakeClient.loginResponse = { userId: "alice", roomIds: ["room1"] };
+  const message = {
+    messageId: "42", createdBy: "bob", createdAt: "2026-11-23T00:00:00Z", content: { text: "Hello" },
+  };
+  const nextQuery = { conversation: { conversationId: "conversation-room1" }, end: "42" };
+  fakeClient.historyResponses = [
+    { messages: [message], nextQuery }, { messages: [], nextQuery: null },
+    { messages: [message], nextQuery }, { messages: [], nextQuery: null },
+  ];
+  const client = createClient(fakeClient);
+  await client.start();
+  try {
+    const messages = [];
+    for await (const item of client.listRoomMessages("room1")) messages.push(item);
+    assert.deepEqual(messages, [message]);
+    const pages = [];
+    for await (const page of client.listRoomMessages("room1").byPage({ maxPageSize: 1 })) pages.push(page);
+    assert.deepEqual(pages, [[message], []]);
+    assert.equal(fakeClient.historyResponses.length, 0);
+  } finally {
+    await client.stop();
+  }
+});
+
+test("history query failures reject instead of becoming empty results", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  fakeClient.loginResponse = { userId: "alice", roomIds: ["room1"] };
+  const error = new Error("History unavailable");
+  fakeClient.historyError = error;
+  const client = createClient(fakeClient);
+  await client.start();
+  try {
+    await assert.rejects(() => client.listRoomMessages("room1").next(), (actual: unknown) => actual === error);
+    await assert.rejects(() => client.listRoomMessages("room1").byPage().next(), (actual: unknown) => actual === error);
+  } finally {
+    await client.stop();
+  }
+});
+
+test("room-updated replaces cached canonical fields before listeners without merging properties", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  fakeClient.loginResponse = { userId: "alice", roomIds: ["room1", "room2"] };
+  fakeClient.roomResponses.set("room1", {
+    roomId: "room1", title: "Original", defaultConversationId: "c.room1.old", etag: "z-version",
+    properties: { removed: true, nested: { old: true } }, members: ["alice", "bob"],
+  });
+  const client = createClient(fakeClient);
+  await client.start();
+  const updates: OnRoomUpdatedArgs[] = [];
+  const joined: string[] = [];
+  client.on("room-joined", (e) => joined.push(e.room.roomId));
+  client.on("room-updated", (event) => {
+    const cached = client.rooms.find((room) => room.roomId === event.room.roomId);
+    assert.equal(cached?.title, event.room.title);
+    assert.equal(cached?.etag, event.room.etag);
+    assert.deepEqual(cached?.properties, event.room.properties);
+    updates.push(event);
+  });
+  const replacement: OnRoomUpdatedArgs["room"] = {
+    roomId: "room1", title: "Replacement", defaultConversationId: "c.room1.new",
+    etag: "a-opaque-version", properties: { nested: { new: true }, value: null },
+  };
+  try {
+    fakeClient.emitRoomUpdated(replacement);
+    assert.deepEqual(updates, [{ room: replacement }]);
+    assert.deepEqual(client.rooms.find((room) => room.roomId === "room1"), {
+      ...replacement, members: ["alice", "bob"],
+    });
+    assert.ok(client.hasJoinedRoom("room2"), "Other rooms must be unchanged");
+    await client.sendToRoom("room1", "Uses the updated default");
+    assert.deepEqual(fakeClient.sendCalls[0]?.payload, {
+      conversation: { conversationId: "c.room1.new" }, content: "Uses the updated default",
+    });
+    const cleared = { ...replacement, title: "", properties: null, etag: "clear-version" };
+    fakeClient.emitRoomUpdated(cleared, "server-message");
+    assert.deepEqual(client.rooms.find((room) => room.roomId === "room1")?.properties, null);
+    assert.deepEqual(updates.at(-1), { room: cleared });
+    assert.deepEqual(joined, []);
+  } finally {
+    await client.stop();
+  }
+});
+
+test("room-updated respects listener lifecycle and never adds unknown or departed rooms", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  const room: OnRoomUpdatedArgs["room"] = {
+    roomId: "room1", title: "Room", defaultConversationId: "c.room1.topic", properties: {}, etag: "v1",
+  };
+  const updates: OnRoomUpdatedArgs[] = [];
+  const listener = (event: OnRoomUpdatedArgs) => updates.push(event);
+  client.on("room-updated", listener);
+  fakeClient.emitRoomUpdated(room);
+  assert.deepEqual(updates, []);
+  await client.start();
+  try {
+    fakeClient.emitRoomUpdated(room);
+    assert.deepEqual(updates, [{ room }]);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+    fakeClient.emitRoomJoined("room1");
+    fakeClient.emitRoomLeft("room1");
+    fakeClient.emitRoomUpdated({ ...room, etag: "after-leave" });
+    assert.equal(client.hasJoinedRoom("room1"), false, "Late updates must not restore membership");
+    assert.equal(updates.length, 2);
+    client.off("room-updated", listener);
+    fakeClient.emitRoomUpdated(room);
+    assert.equal(updates.length, 2);
+    client.on("room-updated", listener);
+  } finally {
+    await client.stop();
+  }
+  fakeClient.emitRoomUpdated(room);
+  assert.equal(updates.length, 2);
+});
+
+test("conversation-created updates only the known room version before listeners", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  fakeClient.loginResponse = { userId: "alice", roomIds: ["room1", "room2"] };
+  const original: RoomInfoWithMembers = {
+    roomId: "room1", title: "Room title", defaultConversationId: "c.room1.default",
+    etag: "z-version", properties: { keep: true }, members: ["alice", "bob"],
+  };
+  fakeClient.roomResponses.set("room1", original);
+  const client = createClient(fakeClient);
+  await client.start();
+  const received: OnConversationCreatedArgs[] = [];
+  const roomEvents: string[] = [];
+  client.on("room-joined", () => roomEvents.push("joined"));
+  client.on("room-updated", () => roomEvents.push("updated"));
+  client.on("conversation-created", (event) => {
+    assert.deepEqual(client.rooms.find((room) => room.roomId === "room1"), { ...original, etag: event.roomEtag });
+    received.push(event);
+  });
+  const created: OnConversationCreatedArgs = {
+    conversation: { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" },
+    title: "Discussion", state: "Normal", roomEtag: "a-opaque-version",
+  };
+  try {
+    fakeClient.emitConversationCreated(created);
+    fakeClient.emitConversationCreated({ ...created, title: "", roomEtag: "next-version" }, "server-message");
+    assert.deepEqual(received, [created, { ...created, title: "", roomEtag: "next-version" }]);
+    assert.deepEqual(roomEvents, []);
+    assert.ok(client.hasJoinedRoom("room2"));
+    await client.sendToRoom("room1", "Still the default");
+    assert.deepEqual(fakeClient.sendCalls[0]?.payload, {
+      conversation: { conversationId: "c.room1.default" }, content: "Still the default",
+    });
+  } finally {
+    await client.stop();
+  }
+});
+
+test("conversation-created respects listener lifecycle and does not restore unknown room membership", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  const created: OnConversationCreatedArgs = {
+    conversation: { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" },
+    title: "", state: "Normal", roomEtag: "v1",
+  };
+  const received: OnConversationCreatedArgs[] = [];
+  const listener = (event: OnConversationCreatedArgs) => received.push(event);
+  client.on("conversation-created", listener);
+  fakeClient.emitConversationCreated(created);
+  assert.deepEqual(received, []);
+  await client.start();
+  try {
+    fakeClient.emitConversationCreated(created);
+    assert.deepEqual(received, [created]);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+    fakeClient.emitRoomJoined("room1");
+    fakeClient.emitRoomLeft("room1");
+    fakeClient.emitConversationCreated(created);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+    assert.equal(received.length, 2);
+    client.off("conversation-created", listener);
+    fakeClient.emitConversationCreated(created);
+    assert.equal(received.length, 2);
+    client.on("conversation-created", listener);
+  } finally {
+    await client.stop();
+  }
+  fakeClient.emitConversationCreated(created);
+  assert.equal(received.length, 2);
+});
+
+test("conversation-updated preserves all states and only updates the room version before listeners", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  fakeClient.loginResponse = { userId: "alice", roomIds: ["room1", "room2"] };
+  const original: RoomInfoWithMembers = {
+    roomId: "room1", title: "Keep room title", etag: "z-version",
+    defaultConversationId: "c.room1.default", properties: { keep: true }, members: ["alice", "bob"],
+  };
+  fakeClient.roomResponses.set("room1", original);
+  const client = createClient(fakeClient);
+  await client.start();
+  const received: OnConversationUpdatedArgs[] = [];
+  const otherEvents: string[] = [];
+  client.on("conversation-created", () => otherEvents.push("created"));
+  client.on("room-joined", () => otherEvents.push("joined"));
+  client.on("room-left", () => otherEvents.push("left"));
+  client.on("room-updated", () => otherEvents.push("room-updated"));
+  client.on("conversation-updated", (event) => {
+    assert.deepEqual(client.rooms.find((room) => room.roomId === "room1"), { ...original, etag: event.roomEtag });
+    received.push(event);
+  });
+  const states: OnConversationUpdatedArgs["state"][] = ["Normal", "Archived", "SoftDeleted"];
+  try {
+    for (const [index, state] of states.entries()) {
+      const event: OnConversationUpdatedArgs = {
+        conversation: { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" },
+        title: index === 0 ? "" : "Updated title", state, roomEtag: `a-version-${index}`,
+      };
+      fakeClient.emitConversationUpdated(event, index === 1 ? "server-message" : "group-message");
+      assert.deepEqual(received.at(-1), event);
+    }
+    assert.equal(received.length, 3);
+    assert.deepEqual(otherEvents, []);
+    assert.ok(client.hasJoinedRoom("room1"), "A soft-deleted conversation does not remove room membership");
+    assert.ok(client.hasJoinedRoom("room2"));
+    await client.sendToRoom("room1", "Still uses the default");
+    assert.deepEqual(fakeClient.sendCalls[0]?.payload, {
+      conversation: { conversationId: "c.room1.default" }, content: "Still uses the default",
+    });
+  } finally {
+    await client.stop();
+  }
+});
+
+test("conversation-updated respects listener lifecycle and never adds unknown or departed rooms", async () => {
+  const fakeClient = new FakeWebPubSubClient();
+  const client = createClient(fakeClient);
+  const event: OnConversationUpdatedArgs = {
+    conversation: { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" },
+    title: "Updated", state: "SoftDeleted", roomEtag: "v1",
+  };
+  const received: OnConversationUpdatedArgs[] = [];
+  const listener = (value: OnConversationUpdatedArgs) => received.push(value);
+  client.on("conversation-updated", listener);
+  fakeClient.emitConversationUpdated(event);
+  assert.deepEqual(received, []);
+  await client.start();
+  try {
+    fakeClient.emitConversationUpdated(event);
+    assert.deepEqual(received, [event]);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+    fakeClient.emitRoomJoined("room1");
+    client.off("conversation-updated", listener);
+    fakeClient.emitConversationUpdated({ ...event, roomEtag: "after-off" });
+    assert.equal(client.rooms.find((room) => room.roomId === "room1")?.etag, "after-off");
+    assert.equal(received.length, 1);
+    fakeClient.emitRoomLeft("room1");
+    client.on("conversation-updated", listener);
+    fakeClient.emitConversationUpdated(event);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+    assert.equal(received.length, 2);
+  } finally {
+    await client.stop();
+  }
+  fakeClient.emitConversationUpdated(event);
+  assert.equal(received.length, 2);
+});
+
+test("refreshRoom replaces canonical fields, preserves unrequested members and emits no synthetic event", async () => {
+  const fake = new FakeWebPubSubClient();
+  fake.loginResponse = { userId: "alice", roomIds: ["room1"] };
+  fake.roomResponses.set("room1", {
+    roomId: "room1", etag: "z-old", title: "Old", defaultConversationId: "c.room1.old",
+    properties: { remove: true }, members: ["alice", "bob"],
+  });
+  const client = createClient(fake);
+  await client.start();
+  const events: string[] = [];
+  client.on("room-joined", () => events.push("joined"));
+  client.on("room-updated", () => events.push("updated"));
+  const replacement: WireRoomInfo = {
+    roomId: "room1", etag: "a-new", title: "New", defaultConversationId: "c.room1.new",
+  };
+  const signal = new AbortController().signal;
+  try {
+    fake.roomResponses.set("room1", replacement);
+    assert.deepEqual(await client.refreshRoom("room1", { abortSignal: signal }), replacement);
+    assert.deepEqual(client.rooms[0], { ...replacement, members: ["alice", "bob"] });
+    assert.deepEqual(fake.getRoomCalls.at(-1)?.payload, { id: "room1", withMembers: false });
+    assert.equal(fake.getRoomCalls.at(-1)?.options?.abortSignal, signal);
+    await client.sendToRoom("room1", "New default");
+    assert.deepEqual(fake.sendCalls.at(-1)?.payload, {
+      conversation: { conversationId: "c.room1.new" }, content: "New default",
+    });
+    const withMembers = { ...replacement, etag: "next", properties: null, members: ["alice"] };
+    fake.roomResponses.set("room1", withMembers);
+    assert.deepEqual(await client.refreshRoom("room1", { withMembers: true }), withMembers);
+    assert.deepEqual(client.rooms[0], withMembers);
+    assert.deepEqual(fake.getRoomCalls.at(-1)?.payload, { id: "room1", withMembers: true });
+    assert.deepEqual(events, []);
+  } finally { await client.stop(); }
+});
+
+for (const race of ["room-update", "conversation-update", "leave-rejoin", "restart", "other-refresh"] as const) {
+  test(`refreshRoom does not overwrite cache changed by ${race} while reading`, async () => {
+    const fake = new FakeWebPubSubClient();
+    fake.loginResponse = { userId: "alice", roomIds: ["room1"] };
+    const original: WireRoomInfo = {
+      roomId: "room1", etag: "v1", title: "Original", defaultConversationId: "c.room1.topic",
+    };
+    fake.roomResponses.set("room1", original);
+    const client = createClient(fake);
+    await client.start();
+    fake.captureRoomBeforeDelay = true;
+    fake.getRoomStarted = new Deferred<void>();
+    fake.getRoomDelay = new Deferred<void>();
+    const delay = fake.getRoomDelay;
+    const stale = { ...original, title: "Stale read", etag: "stale" };
+    fake.roomResponses.set("room1", stale);
+    const pending = client.refreshRoom("room1");
+    await fake.getRoomStarted.promise;
+    try {
+      if (race === "room-update") {
+        fake.emitRoomUpdated({ ...original, etag: "notification", title: "New title", properties: null });
+      } else if (race === "conversation-update") {
+        fake.emitConversationUpdated({
+          conversation: { roomId: "room1" }, title: "Topic", state: "Archived", roomEtag: "conversation-version",
+        });
+      } else if (race === "leave-rejoin") {
+        fake.emitRoomLeft("room1");
+        fake.emitRoomJoined("room1");
+      } else {
+        fake.getRoomDelay = undefined;
+        fake.roomResponses.set("room1", { ...original, etag: "fresh", title: "Fresh read" });
+        if (race === "restart") {
+          await client.stop();
+          await client.start();
+        } else await client.refreshRoom("room1");
+      }
+      const expected = client.rooms[0];
+      delay.resolve();
+      assert.deepEqual(await pending, stale);
+      assert.equal(client.rooms[0], expected, "Do not replace an entry touched during the read");
+    } finally {
+      delay.resolve();
+      await pending;
+      await client.stop();
+    }
+  });
+}
+
+test("refreshRoom does not add unknown or departed rooms or cache a response after stop", async () => {
+  const fake = new FakeWebPubSubClient();
+  const client = createClient(fake);
+  await assert.rejects(() => client.refreshRoom("room1"),
+    (error: unknown) => error instanceof ChatError && error.code === "NotStarted");
+  assert.equal(fake.getRoomCalls.length, 0);
+  await client.start();
+  const snapshot = { roomId: "room1", etag: "v1", title: "Room", defaultConversationId: "c.room1.topic" };
+  fake.roomResponses.set("room1", snapshot);
+  try {
+    assert.deepEqual(await client.refreshRoom("room1"), snapshot);
+    assert.equal(client.hasJoinedRoom("room1"), false);
+    for (const action of ["leave", "stop"] as const) {
+      fake.emitRoomJoined("room1");
+      fake.getRoomStarted = new Deferred<void>();
+      fake.getRoomDelay = new Deferred<void>();
+      const pending = client.refreshRoom("room1");
+      await fake.getRoomStarted.promise;
+      if (action === "leave") fake.emitRoomLeft("room1");
+      else await client.stop();
+      fake.getRoomDelay.resolve();
+      await pending;
+      assert.equal(client.hasJoinedRoom("room1"), false);
+    }
+  } finally { await client.stop(); }
+});
+
+test("refreshRoom preserves failures and rejects invalid etags without changing the cache", async () => {
+  const fake = new FakeWebPubSubClient();
+  fake.loginResponse = { userId: "alice", roomIds: ["room1"] };
+  const snapshot = { roomId: "room1", etag: "v1", title: "Room", defaultConversationId: "c.room1.topic" };
+  fake.roomResponses.set("room1", snapshot);
+  const client = createClient(fake);
+  await client.start();
+  try {
+    for (const code of ["NoPermissionInRoom", "RoomNotFound"]) {
+      fake.getRoomError = new InvocationError("Cannot get room", {
+        invocationId: "refresh-test", errorDetail: { name: code, message: "Cannot get room" },
+      });
+      await assert.rejects(() => client.refreshRoom("room1"),
+        (error: unknown) => error instanceof ChatError && error.code === code);
+    }
+    const transportError = new Error("Transport failed");
+    fake.getRoomError = transportError;
+    await assert.rejects(() => client.refreshRoom("room1"), (error: unknown) => error === transportError);
+    fake.getRoomError = undefined;
+    fake.roomResponses.set("room1", { ...snapshot, etag: "" });
+    await assert.rejects(() => client.refreshRoom("room1"),
+      (error: unknown) => error instanceof ChatError && error.code === "InvalidServerResponse");
+    assert.equal(client.rooms[0], snapshot);
+  } finally { await client.stop(); }
+});
 
 test("stop before start is a no-op", async () => {
   const fakeClient = new FakeWebPubSubClient();
@@ -1318,6 +1956,7 @@ test("stopped event fires on started→not-started transitions only", async () =
   };
   const roomInfo: RoomInfoWithMembers = {
     roomId: "room1",
+    etag: "room-version-1",
     title: "Room 1",
     defaultConversationId: "conversation-room1",
     members: [],
@@ -1341,7 +1980,7 @@ test("stopped event fires on started→not-started transitions only", async () =
     {
       previousState: {
         userId: "alice",
-        rooms: [{ roomId: "room1", title: "Room 1", properties: undefined }],
+        rooms: [{ roomId: "room1", title: "Room 1", properties: undefined, etag: "room-version-1" }],
       },
     },
     "stopped should carry a snapshot of the previous client state",

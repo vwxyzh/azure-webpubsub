@@ -104,6 +104,14 @@ export interface ChatConversation {
   conversationId?: string | null;
 }
 
+/** Result of creating a conversation and the resulting canonical room version. */
+export interface CreateConversationResult {
+  /** The service-assigned room, topic and conversation IDs. */
+  conversation: ChatConversation;
+  /** Room version after creation; may become stale after a subsequent room change. */
+  roomEtag: string;
+}
+
 /** A message edit with a required current etag and complete replacement content. */
 export interface EditMessageRequest {
   /** The conversation containing the message. */
@@ -120,6 +128,12 @@ export interface EditMessageRequest {
   replyTo?: string | null;
   /** Omit to preserve metadata; null clears it, and an object replaces it. */
   metadata?: Record<string, string> | null;
+}
+
+/** Version produced by a successful message edit. */
+export interface EditMessageResult {
+  /** Updated message etag; may become stale after a subsequent update. */
+  etag: string;
 }
 
 /** Identifies a persisted message item whose referenced content should be loaded. */
@@ -156,6 +170,8 @@ export interface RoomMember {
 export interface RoomInfo {
   /** Unique room id. */
   roomId: string;
+  /** Canonical room version, when supplied by room detail or an update notification. */
+  etag?: string;
   /** Display title of the room. */
   title: string;
   /** Free-form room properties, when set. */
@@ -176,6 +192,14 @@ export interface RoomDetail extends RoomInfo {
   members?: string[];
 }
 
+/** Canonical room snapshot fetched explicitly for version recovery. */
+export interface RoomSnapshot extends RoomDetail {
+  /** Exact canonical room version at the time of the read; may subsequently become stale. */
+  etag: string;
+  /** The room's current default conversation. */
+  defaultConversationId: string;
+}
+
 /** Free-form JSON properties associated with a chat user. */
 export type UserProperties = Record<string, unknown>;
 
@@ -188,10 +212,16 @@ export interface UserProfile {
   userId: string;
   /** Ids of rooms the user belongs to. */
   roomIds?: string[];
+  /** User properties, omitted when none have been set. */
+  properties?: UserProperties;
+  /** User status, omitted when unset or cleared rather than serialized as null. */
+  status?: NonNullable<UserStatus>;
 }
 
 /** Result of sending a message, returned by `sendToRoom()` or `sendMessage()`. */
 export interface SendMessageResult {
   /** Service-assigned id of the sent message. */
   messageId: string;
+  /** Initially persisted message version; may become stale after a later update. */
+  etag: string;
 }

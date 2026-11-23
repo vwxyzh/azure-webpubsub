@@ -54,6 +54,9 @@ export interface GetRoomDetailOptions extends OperationOptions {
   withMembers?: boolean;
 }
 
+/** Options for `ChatClient.refreshRoom()`. */
+export interface RefreshRoomOptions extends GetRoomDetailOptions {}
+
 /** Options for `ChatClient.getRoomMembers()`. */
 export interface GetRoomMembersOptions extends OperationOptions {}
 
@@ -68,6 +71,11 @@ export interface CreateRoomOptions extends OperationOptions {
    * existing id rejects with `KnownChatErrorCode.RoomAlreadyExists`.
    */
   roomId?: string;
+  /**
+   * Complete initial room properties. Omit or pass null for no properties.
+   * Serialized JSON must fit in 64 KiB of UTF-16.
+   */
+  properties?: Record<string, unknown> | null;
 }
 
 /** Options for `ChatClient.createConversation()`. */
@@ -102,14 +110,14 @@ export interface AddUserToRoomOptions extends OperationOptions {}
 /** Options for `ChatClient.removeUserFromRoom()`. */
 export interface RemoveUserFromRoomOptions extends OperationOptions {}
 
-/** Options for `ChatClient.listRoomMessages()`. */
-export interface ListRoomMessagesOptions extends OperationOptions {
+/** Options for `ChatClient.listConversationMessages()`. */
+export interface ListConversationMessagesOptions extends OperationOptions {
   /**
-   * Inclusive lower bound on message id; omit to start from the earliest available message.
+   * Exclusive lower message ID bound; omit or pass an empty string for no lower bound.
    */
   startId?: string;
   /**
-   * Inclusive upper bound on message id; omit to read up to the latest message.
+   * Exclusive upper message ID bound; omit or pass an empty string for no upper bound.
    */
   endId?: string;
   /**
@@ -121,3 +129,6 @@ export interface ListRoomMessagesOptions extends OperationOptions {
    */
   maxPageSize?: number;
 }
+
+/** Options for `ChatClient.listRoomMessages()`. */
+export interface ListRoomMessagesOptions extends ListConversationMessagesOptions {}
