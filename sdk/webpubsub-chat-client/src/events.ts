@@ -64,6 +64,21 @@ export interface OnMessageUpdatedArgs extends OnMessageArgs {
   conversation: ChatConversation;
 }
 
+/** A successfully persisted message-stream checkpoint; not an item delta. */
+export interface OnMessageCheckpointArgs {
+  /** Room containing the persisted message. */
+  roomId: string;
+  /** The message stream's identity. */
+  streamId: string;
+  /** Conversation and message identity to use when reloading history. */
+  conversation: ChatConversation;
+  messageId: string;
+  /** Opaque persisted message version. */
+  etag: string;
+  /** Item position when a checkpoint targets an item; otherwise omitted. */
+  itemIndex?: number | null;
+}
+
 /** Argument of the `"user-status-updated"` event for a subscribed user. */
 export interface OnUserStatusUpdatedArgs {
   /** Id of the user whose status changed. */

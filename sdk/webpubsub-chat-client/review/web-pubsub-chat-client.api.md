@@ -56,6 +56,7 @@ export class ChatClient {
     off(event: "stopped", listener: (e: OnStoppedArgs) => void): void;
     off(event: "message", listener: (e: OnMessageArgs) => void): void;
     off(event: "message-updated", listener: (e: OnMessageUpdatedArgs) => void): void;
+    off(event: "message-checkpoint", listener: (e: OnMessageCheckpointArgs) => void): void;
     off(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
     off(event: "room-joined", listener: (e: OnRoomJoinedArgs) => void): void;
     off(event: "room-updated", listener: (e: OnRoomUpdatedArgs) => void): void;
@@ -68,6 +69,7 @@ export class ChatClient {
     on(event: "stopped", listener: (e: OnStoppedArgs) => void): void;
     on(event: "message", listener: (e: OnMessageArgs) => void): void;
     on(event: "message-updated", listener: (e: OnMessageUpdatedArgs) => void): void;
+    on(event: "message-checkpoint", listener: (e: OnMessageCheckpointArgs) => void): void;
     on(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
     on(event: "room-joined", listener: (e: OnRoomJoinedArgs) => void): void;
     on(event: "room-updated", listener: (e: OnRoomUpdatedArgs) => void): void;
@@ -289,14 +291,22 @@ export interface MessageDecoder {
 
 // @public
 export interface MessageDecoderInput {
+    readonly contentType?: string | null;
     // (undocumented)
     readonly data: string;
+    // (undocumented)
+    readonly fileName?: string | null;
+    readonly isAttachment?: boolean;
     // (undocumented)
     readonly itemId: number;
     // (undocumented)
     readonly messageId: string;
     // (undocumented)
     readonly metadata?: Readonly<Record<string, string>> | null;
+    readonly reference?: ContentItemReference | null;
+    // (undocumented)
+    readonly size?: number | null;
+    readonly type?: "Text" | "Binary";
 }
 
 // @public
@@ -349,6 +359,17 @@ export interface OnMessageArgs {
     conversation?: ChatConversation;
     message: ChatMessage;
     roomId: string;
+}
+
+// @public
+export interface OnMessageCheckpointArgs {
+    conversation: ChatConversation;
+    etag: string;
+    itemIndex?: number | null;
+    // (undocumented)
+    messageId: string;
+    roomId: string;
+    streamId: string;
 }
 
 // @public

@@ -31,6 +31,7 @@ import type {
   OnMemberLeftArgs,
   OnMessageArgs,
   OnMessageUpdatedArgs,
+  OnMessageCheckpointArgs,
   OnUserStatusUpdatedArgs,
   OnRoomJoinedArgs,
   OnRoomUpdatedArgs,
@@ -280,12 +281,27 @@ class ChatClient {
           const event: OnMessageUpdatedArgs = { roomId, conversation: body.conversation, message };
           this._emitter.emit("message-updated", event);
           if (!this.useReceiver(message) || !message.streamId) break;
+          const streamId = message.streamId;
 
           const receiver = this._receiverFactory.createReceiver(
             message,
             (decoded) => {
               const event: OnMessageArgs = { roomId, conversation: body.conversation, message: decoded };
               this._emitter.emit("message", event);
+            },
+            (checkpoint) => {
+              if (checkpoint.conversation.roomId !== roomId
+                || (body.conversation.conversationId
+                  && checkpoint.conversation.conversationId !== body.conversation.conversationId)) {
+                logger.warning("Ignoring a checkpoint with mismatched conversation identity.");
+                return false;
+              }
+              const event: OnMessageCheckpointArgs = {
+                roomId, streamId, conversation: checkpoint.conversation,
+                messageId: checkpoint.messageId, etag: checkpoint.etag,
+                ...(checkpoint.itemIndex !== undefined ? { itemIndex: checkpoint.itemIndex } : {}),
+              };
+              this._emitter.emit("message-checkpoint", event);
             },
           );
           if (!receiver) {
@@ -1081,7 +1097,7 @@ class ChatClient {
         "json",
         { abortSignal: options?.abortSignal },
       );
-      const page = result.messages.map((wireMessage): ChatMessage => {
+      const page = await Promise.all(result.messages.map(async (wireMessage): Promise<ChatMessage> => {
         const message = wireMessage as ChatMessage;
         if (!this.useReceiver(message)) {
           return message;
@@ -1090,8 +1106,16 @@ class ChatClient {
         if (!receiver) {
           return message;
         }
-        return receiver.receiveHistory();
-      });
+        return receiver.receiveHistoryWithAttachments(async (reference) => {
+          const loaded = await this.dereference({
+            conversation: query.conversation, messageId: message.messageId, type: "Text", reference,
+          }, { abortSignal: options?.abortSignal });
+          if (typeof loaded.text !== "string") {
+            throw new ChatError("Dereference did not return text for an Agent history attachment.", ERRORS.InvalidServerResponse);
+          }
+          return loaded.text;
+        });
+      }));
       return { page, nextPageLink: result.nextQuery ?? undefined };
     };
 
@@ -1151,6 +1175,8 @@ class ChatClient {
   public on(event: "message", listener: (e: OnMessageArgs) => void): void;
   /** Subscribe to complete service message updates, including edits and Agent stream announcements. */
   public on(event: "message-updated", listener: (e: OnMessageUpdatedArgs) => void): void;
+  /** Subscribe to persisted Agent stream checkpoints; reload history before dereferencing live attachments. */
+  public on(event: "message-checkpoint", listener: (e: OnMessageCheckpointArgs) => void): void;
   /** Subscribe to status notifications for users subscribed through `subscribeUserStatus()`. */
   public on(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
   /** Subscribe to the `room-joined` event, fired when this client joins a room. */
@@ -1179,6 +1205,8 @@ class ChatClient {
   public off(event: "message", listener: (e: OnMessageArgs) => void): void;
   /** Remove a `message-updated` listener previously registered with `on()`. */
   public off(event: "message-updated", listener: (e: OnMessageUpdatedArgs) => void): void;
+  /** Remove a `message-checkpoint` listener previously registered with `on()`. */
+  public off(event: "message-checkpoint", listener: (e: OnMessageCheckpointArgs) => void): void;
   /** Remove a local status listener; this does not cancel the service subscription. */
   public off(event: "user-status-updated", listener: (e: OnUserStatusUpdatedArgs) => void): void;
   /** Remove a `room-joined` listener previously registered with `on()`. */

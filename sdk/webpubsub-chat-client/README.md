@@ -171,7 +171,8 @@ them, membership and history permission. Explicit history queries do not add
 rooms to the local joined-room cache. `listRoomMessages()` retains its existing
 cache check and selects the cached default conversation. Neither method yields
 messages for empty history; both propagate query failures and use the same
-codec decoding (including its existing Agent attachment limitations).
+codec decoding. Agent history preserves stored items and loads externally stored
+Text items for decoding; binary media remains available for explicit dereference.
 
 `createConversation()` returns `{ conversation, roomEtag }`, not a bare
 ChatConversation. Pass `result.conversation` to `sendMessage()` when using the
@@ -359,8 +360,7 @@ reference, copy its `storageType` and opaque `uri` without parsing the URI.
 The service externalizes inline attachment items: recipient notifications and
 history contain `content.reference` instead of the attachment bytes. Item
 metadata supports `contentType`, `fileName`, `size`, and a `custom` string map.
-Use `dereference()` to load a persisted item's referenced content. Agent image
-replay remains a separate limitation.
+Use `dereference()` to load a persisted item's referenced content.
 
 As with `sendToRoom()`, the sender observes one locally synthesized `message`
 event after a successful send. For `sendMessage()` this event contains the
@@ -418,8 +418,59 @@ The service checks that the type and reference belong to the same item in the
 current persisted message; removed, replaced or unrelated references cannot be
 used to read that message's attachments. Copy the reference unchanged, without
 parsing its URI. For Agent streaming, wait for a subsequent checkpoint before
-loading the persisted message and its references. This API does not add
-automatic checkpoint recovery or fix missing Agent image items.
+loading the persisted message and its references.
+
+#### Agent images and attachment replay
+
+Live Agent messages retain attachment flags, media metadata and original array
+positions. A generated image is a `Binary` placeholder with empty `content`,
+not inline image bytes or a dereference-ready URI. Its `metadata.contentType`,
+`fileName` and `size` are retained when supplied. Text attachments remain Text;
+metadata maps replace previous maps without losing accumulated content.
+An attachment-only update emits a `message` event even when it produces no
+AG-UI event. In that case `decodedMessage.delta` is undefined, not a repeated
+text delta. Unknown positions in a partially observed stream are empty item
+placeholders rather than compressed indexes.
+
+Wait for `message-checkpoint` before loading a live image:
+
+```typescript
+import type { OnMessageCheckpointArgs } from "@azure/web-pubsub-chat-client";
+
+async function readCheckpointImage(checkpoint: OnMessageCheckpointArgs, itemIndex: number) {
+  for await (const message of client.listConversationMessages(checkpoint.conversation)) {
+    if (message.messageId !== checkpoint.messageId) continue;
+    const item = message.content.items?.[itemIndex];
+    if (item?.type !== "Binary" || !item.content?.reference) return;
+    const result = await client.dereference({
+      conversation: checkpoint.conversation,
+      messageId: message.messageId,
+      type: item.type,
+      reference: item.content.reference,
+    });
+    return result.binary; // Base64 bytes, loaded only on demand.
+  }
+}
+```
+
+`message-checkpoint` carries roomId, streamId, conversation, messageId, etag
+and optional itemIndex. It marks successful persistence of prior items, does
+not replay a codec delta, and updates the receiver's etag for subsequent live
+messages. A checkpoint may cover the whole message, so retain the live array
+position when deciding which image to read. Snapshots can advance while being
+queried; the returned history etag may be newer. The SDK does not download
+images or automatically query history on every checkpoint, nor recover streams
+whose initial MessageUpdated announcement was missed.
+
+Historical messages retain the exact stored content/items, references, item
+order and media metadata. Codec decoding is a separate `decodedMessage`
+projection. For externally stored Text items in codec-backed messages, history
+queries call `dereference()` to obtain text for replay while keeping the
+original `content.reference` in the returned message. Missing/unreadable
+attachments reject the history query; a download-only response cannot be used
+as decoded text. Binary items are not parsed as AG-UI text and are not
+automatically downloaded. Custom codecs receive the item type, attachment
+flag, media fields and original reference as well as loaded text when applicable.
 
 #### Editing messages
 
@@ -470,8 +521,8 @@ After an unsuccessful edit, reload the message to determine its persisted state.
 `message-updated` also exposes complete service snapshots for Agent messages
 and stream announcements, without codec reconstruction, so stored attachment
 references are preserved. Agent live deltas still use the existing `message`
-event. This does not fix the separately documented Agent history/image replay
-or checkpoint recovery limitations.
+event. Attachment/history preservation and checkpoint handling are described
+above; automatic mid-stream recovery remains a separate limitation.
 
 #### Service contracts not yet exposed by the SDK
 
@@ -595,6 +646,7 @@ client.off('message', onMsg);
 | `stopped` | `OnStoppedArgs` | The client transitioned to not-started (explicit `stop()` or transport-driven); `previousState` snapshots its `userId` and `rooms` before it stopped. |
 | `message` | `OnMessageArgs` | New message received (or sent by this client). |
 | `message-updated` | `OnMessageUpdatedArgs` | Complete service message snapshot after an update, including the editor's connection and Agent stream announcements. |
+| `message-checkpoint` | `OnMessageCheckpointArgs` | Persisted Agent stream snapshot identity and etag; use history then dereference for live attachments. |
 | `user-status-updated` | `OnUserStatusUpdatedArgs` | A subscribed user's complete status changed; `status` is `null` when cleared. |
 | `room-joined` | `OnRoomJoinedArgs` | This client joined a room. |
 | `room-updated` | `OnRoomUpdatedArgs` | Complete canonical room snapshot; known cached rooms are updated before listeners run. |

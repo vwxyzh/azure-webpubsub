@@ -5,7 +5,7 @@ import { InvocationError, type WebPubSubClientCredential, type WebPubSubDataType
 import { ChatClient, ChatError } from "../src/chatClient.js";
 import type { UserProperties, UserStatus, OnUserStatusUpdatedArgs, ChatConversation, CreateConversationOptions, CreateRoomOptions, RoomMember, MessageContent, SendMessageOptions, DereferenceRequest, DereferenceResult, EditMessageRequest, OnMessageUpdatedArgs } from "../src/index.js";
 import { INVOCATION_NAME } from "../src/constant.js";
-import type { OnMessageArgs, OnStoppedArgs, OnRoomLeftArgs, OnRoomUpdatedArgs, OnConversationCreatedArgs, OnConversationUpdatedArgs } from "../src/events.js";
+import type { OnMessageArgs, OnStoppedArgs, OnRoomLeftArgs, OnRoomUpdatedArgs, OnConversationCreatedArgs, OnConversationUpdatedArgs, OnMessageCheckpointArgs } from "../src/events.js";
 import type { MessageInfo, MessageRangeQuery, RoomInfo as WireRoomInfo, RoomInfoWithMembers, UserProfile, QueryMessageHistoryResponse } from "../src/generatedTypes.js";
 import type { OperationOptions, SendToRoomOptions } from "../src/options.js";
 
@@ -375,7 +375,8 @@ test("listRoomMessages follows a continuation after an empty page", async () => 
   };
   const message: MessageInfo = {
     messageId: "19",
-    messageBodyType: "Inline",
+    createdBy: "bob",
+    createdAt: "2026-11-23T00:00:00Z",
     content: { text: "Earlier message" },
   };
   fakeClient.historyResponses = [
@@ -1203,8 +1204,11 @@ test("message-updated announcements preserve the existing Agent stream message p
   await client.start();
   const updates: OnMessageUpdatedArgs[] = [];
   const messages: OnMessageArgs[] = [];
+  const checkpoints: OnMessageCheckpointArgs[] = [];
   client.on("message-updated", (event) => updates.push(event));
   client.on("message", (event) => messages.push(event));
+  const checkpointListener = (event: OnMessageCheckpointArgs) => checkpoints.push(event);
+  client.on("message-checkpoint", checkpointListener);
   const conversation = { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" };
   const message = {
     messageId: "42", streamId: "stream1", etag: "v1",
@@ -1223,12 +1227,38 @@ test("message-updated announcements preserve the existing Agent stream message p
             metadata: { "ag-ui.eventType": "text_message", "x-ms-agent-streaming-status": "completed" },
           } },
         };
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 2 },
+          data: { operation: "MessageItem", body: {
+            itemId: 1, data: "", isAttachment: true, contentType: "image/png", fileName: "image.png", size: 68,
+          } },
+        };
+        assert.equal(checkpoints.length, 0, "A live attachment is not a persistence signal");
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 3 },
+          data: { operation: "MessageCheckPoint", body: { conversation, messageId: "42", etag: "checkpoint-v2" } },
+        };
+        client.off("message-checkpoint", checkpointListener);
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 4 },
+          data: { operation: "MessageCheckPoint", body: { conversation, messageId: "42", etag: "checkpoint-v3" } },
+        };
       },
     });
     assert.deepEqual(updates, [{ roomId: "room1", conversation, message }]);
     assert.ok(messages.length > 0);
     assert.equal(messages.at(-1)?.message.content.items?.[0].content?.text, "Hello");
     assert.deepEqual(messages.at(-1)?.conversation, conversation);
+    assert.equal(messages.at(-1)?.message.content.items?.[1].type, "Binary");
+    assert.equal(messages.at(-1)?.message.content.items?.[1].isAttachment, true);
+    assert.deepEqual(checkpoints, [{
+      roomId: "room1", streamId: "stream1", conversation, messageId: "42", etag: "checkpoint-v2",
+    }]);
+    assert.deepEqual(fakeClient.historyCalls, [], "Checkpoints do not automatically fetch images");
+    assert.deepEqual(fakeClient.dereferenceCalls, []);
   } finally {
     await client.stop();
   }
@@ -1391,6 +1421,47 @@ test("explicit conversation history propagates service errors and retains room-w
       await assert.rejects(() => client.listConversationMessages({ roomId: "room1" }).next(),
         (error: unknown) => error instanceof ChatError && error.code === code);
     }
+  } finally {
+    await client.stop();
+  }
+});
+
+test("Agent history loads external Text for decoding but retains binary and original references", async () => {
+  const fake = new FakeWebPubSubClient();
+  const client = createClient(fake);
+  await client.start();
+  const conversation = { conversationId: "c.room1.topic2" };
+  const reference = { storageType: "table", uri: "external-text" };
+  const message = {
+    messageId: "42", createdBy: "agent", createdAt: "2026-11-25T00:00:00Z",
+    metadata: { codecKind: "ag-ui-codec-v1" },
+    content: { items: [
+      { type: "Binary" as const, isAttachment: true, content: { reference: { storageType: "table", uri: "image-ref" } },
+        metadata: { contentType: "image/png", size: 68 } },
+      { type: "Text" as const, isAttachment: true, content: { reference },
+        metadata: { custom: { "ag-ui.eventType": "text_message", "x-ms-agent-streaming-status": "completed" } } },
+    ] },
+  };
+  const signal = new AbortController().signal;
+  try {
+    fake.historyResponses.push({ messages: [message], nextQuery: null });
+    fake.dereferenceResponse = { text: "Loaded attachment" };
+    const result = await client.listConversationMessages(conversation, { abortSignal: signal }).next();
+    assert.equal(result.done, false);
+    assert.deepEqual(result.value.content, message.content);
+    assert.equal(result.value.decodedMessage?.codecKind, "ag-ui-codec-v1");
+    assert.deepEqual(fake.dereferenceCalls[0]?.payload, { conversation, messageId: "42", type: "Text", reference });
+    assert.equal(fake.dereferenceCalls[0]?.options?.abortSignal, signal);
+    assert.equal(fake.dereferenceCalls.length, 1, "Do not download binary media to replay text");
+    fake.historyResponses.push({ messages: [message], nextQuery: null });
+    fake.dereferenceResponse = { downloadUri: "https://example.invalid/file" };
+    await assert.rejects(() => client.listConversationMessages(conversation).next(),
+      (error: unknown) => error instanceof ChatError && error.code === "InvalidServerResponse");
+    fake.historyResponses.push({ messages: [message], nextQuery: null });
+    const error = new Error("Storage unavailable");
+    fake.dereferenceError = error;
+    await assert.rejects(() => client.listConversationMessages(conversation).next(),
+      (actual: unknown) => actual === error);
   } finally {
     await client.stop();
   }
