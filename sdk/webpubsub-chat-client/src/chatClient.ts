@@ -68,6 +68,8 @@ import type {
   RemoveUserFromRoomOptions,
 } from "./options.js";
 import type { AgentMessageReceiver } from "./agentMessageReceiver.js";
+import type { AgentMessageCheckpoint } from "./agentMessageReceiver.js";
+import { AgentStreamRecovery } from "./agentStreamRecovery.js";
 import type { ConversationInfo } from "./models.js";
 import type { ListConversationsOptions } from "./options.js";
 import type {
@@ -148,6 +150,7 @@ class ChatClient {
   private readonly _receiverFactory: ReceiverFactory;
   private readonly _codecs: MessageCodec[];
   private readonly _streamReceivers = new Map<string, AgentMessageReceiver>();
+  private readonly _agentStreamControllers = new Map<string, AbortController>();
 
   private readonly _emitter = new EventEmitter();
   private readonly _rooms = new Map<string, WireRoomInfo>();
@@ -217,35 +220,115 @@ class ChatClient {
   /** Removes all decoder providers, including the default AG-UI codec. */
   public clearCodec(): void {
     this._codecs.length = 0;
-    this._streamReceivers.clear();
+    this.cancelAgentStreams();
   }
 
   private async _handleGroupStream(stream: GroupStream): Promise<void> {
+    if (!this._isStarted && !this._startPromise) return;
     const key = streamCodecKey(stream.groupName, stream.streamId);
+    this._agentStreamControllers.get(key)?.abort();
     const receiver = this._streamReceivers.get(key);
-    if (!receiver) {
-      logger.warning(
-        `Received group stream '${stream.streamId}' without an announced agent codec.`,
-      );
-      try {
-        for await (const _message of stream) {
-          // Drain unmatched frames so their buffers can be released.
-        }
-      } catch (error) {
-        logger.warning(`Failed to drain unmatched group stream '${stream.streamId}': ${error}`);
-      }
-      return;
-    }
-
+    this._streamReceivers.delete(key);
+    const controller = new AbortController();
+    this._agentStreamControllers.set(key, controller);
     try {
-      for await (const message of stream) {
-        receiver.receiveLive(message);
-      }
+      await new AgentStreamRecovery(stream, receiver, {
+        signal: controller.signal,
+        loadSnapshot: async (checkpoint, signal) => {
+          if (!/^(0|[1-9][0-9]{0,19})$/.test(checkpoint.messageId)
+            || BigInt(checkpoint.messageId) > 18446744073709551615n) {
+            throw new ChatError("Agent checkpoint has an invalid message ID.", ERRORS.InvalidServerResponse);
+          }
+          const id = BigInt(checkpoint.messageId);
+          const response = await this.invokeWithReturnType<{ messages: ChatMessage[] }>(
+            INVOCATION_NAME.LIST_MESSAGES,
+            {
+              conversation: checkpoint.conversation,
+              ...(id > 0n ? { start: (id - 1n).toString() } : {}),
+              ...(id < 18446744073709551615n ? { end: (id + 1n).toString() } : {}),
+              maxCount: 1,
+            },
+            "json",
+            { abortSignal: signal },
+          );
+          const message = response?.messages?.find((item) => item.messageId === checkpoint.messageId);
+          if (!message) throw new ChatError("Agent checkpoint message was not found in history.", ERRORS.InvalidServerResponse);
+          return message;
+        },
+        loadText: async (checkpoint, reference, signal) => {
+          const loaded = await this.dereference({
+            conversation: checkpoint.conversation, messageId: checkpoint.messageId, type: "Text", reference,
+          }, { abortSignal: signal });
+          if (typeof loaded.text !== "string") {
+            throw new ChatError("Dereference did not return text for an Agent recovery attachment.", ERRORS.InvalidServerResponse);
+          }
+          return loaded.text;
+        },
+        createReceiver: (message, checkpoint) =>
+          this.createAgentReceiver(message, checkpoint.conversation, stream.streamId),
+        emit: (message, checkpoint) => {
+          this._emitter.emit("message", {
+            roomId: stream.groupName, conversation: checkpoint.conversation, message,
+          } satisfies OnMessageArgs);
+        },
+        checkpoint: (checkpoint) => this.emitAgentCheckpoint(stream.groupName, stream.streamId, checkpoint),
+      }).run();
     } catch (error) {
-      logger.warning(`Failed to consume agent group stream '${stream.streamId}': ${error}`);
+      if (!controller.signal.aborted) {
+        logger.warning(`Failed to consume agent group stream '${stream.streamId}': ${error}`);
+      }
     } finally {
-      this._streamReceivers.delete(key);
+      if (this._agentStreamControllers.get(key) === controller) {
+        this._agentStreamControllers.delete(key);
+        this._streamReceivers.delete(key);
+      }
+      controller.abort();
     }
+  }
+
+  private cancelAgentStreams(roomId?: string): void {
+    for (const [key, controller] of this._agentStreamControllers) {
+      if (roomId === undefined || key.startsWith(`${roomId}\u0000`)) {
+        controller.abort();
+        this._agentStreamControllers.delete(key);
+      }
+    }
+    for (const key of this._streamReceivers.keys()) {
+      if (roomId === undefined || key.startsWith(`${roomId}\u0000`)) this._streamReceivers.delete(key);
+    }
+  }
+
+  private emitAgentCheckpoint(roomId: string, streamId: string, checkpoint: AgentMessageCheckpoint): void {
+    const event: OnMessageCheckpointArgs = {
+      roomId, streamId, conversation: checkpoint.conversation,
+      messageId: checkpoint.messageId, etag: checkpoint.etag,
+      ...(checkpoint.itemIndex !== undefined ? { itemIndex: checkpoint.itemIndex } : {}),
+    };
+    this._emitter.emit("message-checkpoint", event);
+  }
+
+  private createAgentReceiver(
+    message: ChatMessage, conversation: ChatConversation, streamId: string,
+  ): AgentMessageReceiver | undefined {
+    const roomId = conversation.roomId;
+    if (!roomId) return undefined;
+    const active = () => this._agentStreamControllers.has(streamCodecKey(roomId, streamId));
+    return this._receiverFactory.createReceiver(
+      message,
+      (decoded) => {
+        if (!active()) return;
+        this._emitter.emit("message", { roomId, conversation, message: decoded } satisfies OnMessageArgs);
+      },
+      (checkpoint) => {
+        if (!active()) return false;
+        if (checkpoint.conversation.roomId !== roomId
+          || (conversation.conversationId && checkpoint.conversation.conversationId !== conversation.conversationId)) {
+          logger.warning("Ignoring a checkpoint with mismatched conversation identity.");
+          return false;
+        }
+        this.emitAgentCheckpoint(roomId, streamId, checkpoint);
+      },
+    );
   }
 
   private async _handleNotification(data: Notification): Promise<void> {
@@ -293,35 +376,21 @@ class ChatClient {
           if (!this.useReceiver(message) || !message.streamId) break;
           const streamId = message.streamId;
 
-          const receiver = this._receiverFactory.createReceiver(
-            message,
-            (decoded) => {
-              const event: OnMessageArgs = { roomId, conversation: body.conversation, message: decoded };
-              this._emitter.emit("message", event);
-            },
-            (checkpoint) => {
-              if (checkpoint.conversation.roomId !== roomId
-                || (body.conversation.conversationId
-                  && checkpoint.conversation.conversationId !== body.conversation.conversationId)) {
-                logger.warning("Ignoring a checkpoint with mismatched conversation identity.");
-                return false;
-              }
-              const event: OnMessageCheckpointArgs = {
-                roomId, streamId, conversation: checkpoint.conversation,
-                messageId: checkpoint.messageId, etag: checkpoint.etag,
-                ...(checkpoint.itemIndex !== undefined ? { itemIndex: checkpoint.itemIndex } : {}),
-              };
-              this._emitter.emit("message-checkpoint", event);
-            },
-          );
+          const key = streamCodecKey(roomId, streamId);
+          if (this._agentStreamControllers.has(key) || this._streamReceivers.has(key)) break;
+          const receiver = this.createAgentReceiver(message, body.conversation, streamId);
           if (!receiver) {
             break;
           }
-          this._streamReceivers.set(streamCodecKey(roomId, message.streamId), receiver);
+          this._streamReceivers.set(key, receiver);
           break;
         }
         case "RoomJoined": {
           const roomInfo = data.body as NewRoomNotificationBody as WireRoomInfo;
+          const previous = this._rooms.get(roomInfo.roomId);
+          if (previous && previous.defaultConversationId !== roomInfo.defaultConversationId) {
+            this.cancelAgentStreams(roomInfo.roomId);
+          }
           // Add to _rooms first so listeners can use listRoomMessages
           this._rooms.set(roomInfo.roomId, roomInfo);
           const event: OnRoomJoinedArgs = { room: roomInfo };
@@ -1146,6 +1215,7 @@ class ChatClient {
   }
 
   private removeRoomFromCache(roomId: string, title?: string): void {
+    this.cancelAgentStreams(roomId);
     const roomInfo = this._rooms.get(roomId);
     if (!roomInfo) return;
     this._rooms.delete(roomId);
@@ -1457,7 +1527,7 @@ class ChatClient {
     this._userId = undefined;
     this._rooms.clear();
     this._conversationIds.clear();
-    this._streamReceivers.clear();
+    this.cancelAgentStreams();
     if (stoppedEvent) {
       this._emitter.emit("stopped", stoppedEvent);
     }

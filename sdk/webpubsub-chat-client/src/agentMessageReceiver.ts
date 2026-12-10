@@ -53,18 +53,19 @@ export class AgentMessageReceiver {
     return this._chatMessage.messageId;
   }
 
-  public receiveLive(message: GroupStreamMessage): void {
+  public receiveLive(message: GroupStreamMessage): boolean {
     const output = readAgentLiveMessage(message, this.messageId);
     if (!output) {
-      return;
+      return false;
     }
     if (output.kind === "checkpoint") {
-      if (this._checkpoint?.(output) === false) return;
+      if (this._checkpoint?.(output) === false) return false;
       this._chatMessage = { ...this._chatMessage, etag: output.etag };
-      return;
+      return true;
     }
     const { kind: _kind, ...item } = output;
     this._receiveItem(item, true);
+    return true;
   }
 
   public receiveHistory(): ChatMessage {
@@ -81,6 +82,16 @@ export class AgentMessageReceiver {
       }
     }
     return this._decodeHistory(textByItemId);
+  }
+
+  public async resumeHistoryWithAttachments(
+    loadText: (reference: ContentItemReference) => Promise<string>,
+  ): Promise<ChatMessage> {
+    const snapshot = await this.receiveHistoryWithAttachments(loadText);
+    for (const [itemId, item] of (this._chatMessage.content.items ?? []).entries()) {
+      this._itemsByItemId.set(itemId, item);
+    }
+    return snapshot;
   }
 
   private _decodeHistory(textByItemId = new Map<number, string>()): ChatMessage {
@@ -142,7 +153,7 @@ export class AgentMessageReceiver {
       const type = item.type ?? previous?.type ?? "Text";
       this._itemsByItemId.set(item.itemId, {
         type,
-        content: type === "Binary" ? {} : { text: data },
+        content: type === "Binary" ? previous?.content ?? {} : { text: data },
         metadata: {
           ...previous?.metadata,
           ...toContentItemMetadata(this._metadataByItemId.get(item.itemId)),
@@ -185,6 +196,17 @@ export class AgentMessageReceiver {
       content: { items },
     };
   }
+}
+
+export function readAgentCheckpoint(message: GroupStreamMessage): AgentMessageCheckpoint | undefined {
+  if (!isRecord(message.data) || message.data.operation !== "MessageCheckPoint") return undefined;
+  const body = message.data.body;
+  if (!isRecord(body) || typeof body.messageId !== "string" || body.messageId.length === 0) {
+    logger.warning("Ignoring an Agent checkpoint without a message identity.");
+    return undefined;
+  }
+  const output = readAgentLiveMessage(message, body.messageId);
+  return output?.kind === "checkpoint" ? output : undefined;
 }
 
 function readAgentLiveMessage(

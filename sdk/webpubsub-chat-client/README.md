@@ -481,8 +481,7 @@ not replay a codec delta, and updates the receiver's etag for subsequent live
 messages. A checkpoint may cover the whole message, so retain the live array
 position when deciding which image to read. Snapshots can advance while being
 queried; the returned history etag may be newer. The SDK does not download
-images or automatically query history on every checkpoint, nor recover streams
-whose initial MessageUpdated announcement was missed.
+images or automatically query history on every checkpoint of a healthy stream.
 
 The latest service spec checks for checkpoints every 10 seconds while the
 Agent runs, including before the first item. With no changed items it can repeat
@@ -490,7 +489,11 @@ the same checkpoint/etag without writing storage. Changed items are checkpointed
 only after saving; a failed save does not replay an older checkpoint after
 newer items. A repeated checkpoint is not a new content delta.
 
-The specified recovery algorithm for a client with no snapshot is:
+#### Agent mid-stream recovery
+
+The SDK automatically recovers an observed Agent stream whose initial
+MessageUpdated announcement was missed, including when a client starts while
+generation is already in progress:
 
 1. Ignore MessageItem updates until the first checkpoint, while still handling
    Close and endOfStream. The snapshot already contains the preceding items.
@@ -503,11 +506,36 @@ The specified recovery algorithm for a client with no snapshot is:
    message (no streamId) can be used directly; otherwise restart from a later
    checkpoint and buffer only the updates after it.
 
-This algorithm is a **service protocol requirement, not implemented automatic
-SDK recovery**. Currently an unannounced stream is drained without exposing
-its checkpoints or close frames. The checkpoint-image example above only reads
-persisted data; it does not establish a safe baseline for replaying live deltas.
-The SDK has no checkpoint-based sequence-gap recovery.
+Recovery uses the checkpoint's exact message ID (without converting uint64 IDs
+to JavaScript numbers) to query history. External Text attachments are loaded
+for codec reconstruction; Binary references and their metadata are preserved
+without downloading image bytes. The recovered baseline is emitted through
+`message` with `decodedMessage.delta` undefined, followed by new live updates
+for the same message. Reconcile by conversation/message identity rather than
+appending a new UI message for every emission. Recovery does not synthesize a
+`message-updated` notification.
+
+Stream-sequence duplicates are ignored; gaps invalidate the current baseline.
+A later checkpoint can supersede an in-flight recovery read, and repeated
+checkpoints do not duplicate content. During initial recovery the checkpoint
+event is emitted once its baseline is installed. Healthy streams continue
+exposing checkpoints without reloading history.
+
+Each recovery read, including Text attachment loading, has a 30-second timeout.
+The buffer is limited to 1024 frames and 4 MiB of UTF-16 serialized payload
+accounting. A failed read, unsupported codec, timeout or buffer overflow is
+logged; the SDK waits for a later checkpoint rather than applying uncertain
+content. Leave, stop/restart and clearing codecs cancel pending recovery and
+discard late results. Close/end before a checkpoint does not expose partial
+text; a normal stream end can still finish an already-started snapshot read.
+Close error codes and transport failures are logged, not exposed as a new
+public lifecycle event.
+
+This recovers streams actually observed by the connection, not a proactive
+scan of all in-progress room messages. If the stream ends before a usable
+checkpoint is received, explicitly query history. Reliable transport recovery
+of an existing connection and this checkpoint-based new-connection recovery
+are separate mechanisms.
 
 Historical messages retain the exact stored content/items, references, item
 order and media metadata. Codec decoding is a separate `decodedMessage`
@@ -569,7 +597,7 @@ After an unsuccessful edit, reload the message to determine its persisted state.
 and stream announcements, without codec reconstruction, so stored attachment
 references are preserved. Agent live deltas still use the existing `message`
 event. Attachment/history preservation and checkpoint handling are described
-above; automatic mid-stream recovery remains a separate limitation.
+above, including automatic checkpoint-based mid-stream recovery.
 
 Successful REST message PATCH also sends MessageUpdated to every room
 connection, with the same committed etag as its REST response. Rejected writes

@@ -60,6 +60,8 @@ class FakeWebPubSubClient {
   public getRoomError?: Error;
   public historyResponses: QueryMessageHistoryResponse[] = [];
   public historyError?: Error;
+  public historyStarted?: Deferred<void>;
+  public historyDelay?: Deferred<void>;
   public historyCalls: Array<{ payload: unknown; dataType: WebPubSubDataType; options?: OperationOptions }> = [];
   public roomMembers: RoomMember[] = [];
   public getRoomMembersError?: Error;
@@ -195,6 +197,8 @@ class FakeWebPubSubClient {
 
     if (eventName === INVOCATION_NAME.LIST_MESSAGES) {
       this.historyCalls.push({ payload, dataType, options });
+      this.historyStarted?.resolve();
+      if (this.historyDelay) await this.historyDelay.promise;
       if (this.historyError) throw this.historyError;
       const response = this.historyResponses.shift();
       assert.ok(response, "Unexpected history query");
@@ -1506,6 +1510,114 @@ test("message-updated announcements preserve the existing Agent stream message p
     await client.stop();
   }
 });
+
+test("an unannounced Agent stream recovers the checkpoint's exact uint64 message and resumes live text", async () => {
+  const fake = new FakeWebPubSubClient();
+  const client = createClient(fake);
+  const conversation = { roomId: "room1", topicId: "topic2", conversationId: "c.room1.topic2" };
+  const messageId = "9007199254740993";
+  const metadata = { "ag-ui.eventType": "text_message", "x-ms-agent-streaming-status": "streaming" };
+  fake.historyResponses = [{
+    messages: [{
+      messageId, createdBy: "agent", createdAt: "2026-12-10T00:00:00Z", etag: "checkpoint-version",
+      streamId: "stream1", metadata: { codecKind: "ag-ui-codec-v1" },
+      content: { items: [{ type: "Text", isAttachment: false, content: { text: "prefix" }, metadata: { custom: metadata } }] },
+    }], nextQuery: null,
+  }];
+  const messages: OnMessageArgs[] = [];
+  const checkpoints: OnMessageCheckpointArgs[] = [];
+  client.on("message", (event) => messages.push(event));
+  client.on("message-checkpoint", (event) => checkpoints.push(event));
+  await client.start();
+  try {
+    await fake.emitGroupStream({
+      groupName: "room1", streamId: "stream1", abortSignal: new AbortController().signal,
+      async *[Symbol.asyncIterator](): AsyncGenerator<GroupStreamMessage> {
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 8 },
+          data: { operation: "MessageItem", body: { itemId: 0, data: "ignore me", metadata } },
+        };
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 9 },
+          data: { operation: "MessageCheckPoint", body: { conversation, messageId, etag: "checkpoint-version" } },
+        };
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 10 },
+          data: { operation: "MessageItem", body: { itemId: 0, data: "+tail", metadata } },
+        };
+      },
+    });
+    assert.deepEqual(fake.historyCalls[0]?.payload, {
+      conversation, start: "9007199254740992", end: "9007199254740994", maxCount: 1,
+    });
+    assert.equal(messages[0]?.message.content.items?.[0].content?.text, "prefix");
+    assert.equal(messages.at(-1)?.message.content.items?.[0].content?.text, "prefix+tail");
+    assert.equal(messages.at(-1)?.message.etag, "checkpoint-version");
+    assert.deepEqual(messages.at(-1)?.conversation, conversation);
+    assert.deepEqual(checkpoints, [{
+      roomId: "room1", streamId: "stream1", conversation, messageId, etag: "checkpoint-version",
+    }]);
+  } finally {
+    await client.stop();
+  }
+});
+
+for (const lifecycle of ["leave-rejoin", "stop-restart", "clear-codecs"] as const) {
+  test(`Agent recovery discards a pending read across ${lifecycle}`, async () => {
+    const fake = new FakeWebPubSubClient();
+    fake.loginResponse = { userId: "alice", roomIds: ["room1"] };
+    const client = createClient(fake);
+    const conversation = { roomId: "room1", topicId: "topic", conversationId: "c.room1.topic" };
+    fake.historyStarted = new Deferred<void>();
+    fake.historyDelay = new Deferred<void>();
+    fake.historyResponses = [{
+      messages: [{
+        messageId: "42", createdBy: "agent", createdAt: "2026-12-10T00:00:00Z",
+        etag: "v1", streamId: "stream1", metadata: { codecKind: "ag-ui-codec-v1" },
+        content: { items: [] },
+      }], nextQuery: null,
+    }];
+    const messages: OnMessageArgs[] = [];
+    const checkpoints: OnMessageCheckpointArgs[] = [];
+    client.on("message", (event) => messages.push(event));
+    client.on("message-checkpoint", (event) => checkpoints.push(event));
+    await client.start();
+    const streamDone = fake.emitGroupStream({
+      groupName: "room1", streamId: "stream1", abortSignal: new AbortController().signal,
+      async *[Symbol.asyncIterator](): AsyncGenerator<GroupStreamMessage> {
+        yield {
+          groupName: "room1", fromUserId: "agent", dataType: "json",
+          stream: { streamId: "stream1", streamSequenceId: 6 },
+          data: { operation: "MessageCheckPoint", body: { conversation, messageId: "42", etag: "v1" } },
+        };
+        await fake.historyDelay!.promise;
+      },
+    });
+    try {
+      await fake.historyStarted.promise;
+      if (lifecycle === "leave-rejoin") {
+        fake.emitRoomLeft("room1");
+        fake.emitRoomJoined("room1");
+      } else if (lifecycle === "stop-restart") {
+        await client.stop();
+        await client.start();
+      } else client.clearCodec();
+      assert.equal(fake.historyCalls[0]?.options?.abortSignal?.aborted, true);
+      fake.historyDelay.resolve();
+      await streamDone;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(messages, []);
+      assert.deepEqual(checkpoints, []);
+    } finally {
+      fake.historyDelay.resolve();
+      await streamDone;
+      await client.stop();
+    }
+  });
+}
 
 const sendCases: Array<{
   name: string;
