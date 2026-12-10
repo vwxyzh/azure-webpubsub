@@ -57,6 +57,9 @@ export interface GetRoomDetailOptions extends OperationOptions {
 /** Options for `ChatClient.refreshRoom()`. */
 export interface RefreshRoomOptions extends GetRoomDetailOptions {}
 
+/** Options for `ChatClient.updateRoomProperties()`. */
+export interface UpdateRoomPropertiesOptions extends OperationOptions {}
+
 /** Options for `ChatClient.getRoomMembers()`. */
 export interface GetRoomMembersOptions extends OperationOptions {}
 
@@ -76,6 +79,16 @@ export interface CreateRoomOptions extends OperationOptions {
    * Serialized JSON must fit in 64 KiB of UTF-16.
    */
   properties?: Record<string, unknown> | null;
+}
+
+/** Options for `ChatClient.listConversations()`. */
+export interface ListConversationsOptions extends OperationOptions {
+  /** Include conversation titles. */
+  requireTitle?: boolean;
+  /** Include properties, currently always null. */
+  requireProperties?: boolean;
+  /** Include approximate message timestamps, which may lag or be null. */
+  requireApproximateMessageTimestamp?: boolean;
 }
 
 /** Options for `ChatClient.createConversation()`. */
@@ -103,6 +116,15 @@ export interface DereferenceOptions extends OperationOptions {}
 
 /** Options for `ChatClient.editMessage()`. */
 export interface EditMessageOptions extends OperationOptions {}
+
+/** Options for `ChatClient.appendMessageItem()`. */
+export interface AppendMessageItemOptions extends OperationOptions {}
+
+/** Options for `ChatClient.updateMessageItem()`. */
+export interface UpdateMessageItemOptions extends OperationOptions {}
+
+/** Options for `ChatClient.deleteMessageItem()`. */
+export interface DeleteMessageItemOptions extends OperationOptions {}
 
 /** Options for `ChatClient.addUserToRoom()`. */
 export interface AddUserToRoomOptions extends OperationOptions {}

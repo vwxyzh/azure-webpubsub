@@ -9,6 +9,7 @@ const INVOCATION_NAME = {
     SUBSCRIBE_USER_STATUS: "chat.subscribeUserStatus",
     UNSUBSCRIBE_USER_STATUS: "chat.unsubscribeUserStatus",
     GET_ROOM: "chat.getRoom",
+    UPDATE_ROOM_PROPERTIES: "chat.updateRoomProperties",
     GET_ROOM_MEMBERS: "chat.getRoomMembers",
     LEAVE_ROOM: "chat.leaveRoom",
     LIST_MESSAGES: "chat.queryMessageHistory",
@@ -16,8 +17,12 @@ const INVOCATION_NAME = {
     SEND_MESSAGE: "chat.sendMessage",
     DEREFERENCE: "chat.dereference",
     EDIT_MESSAGE: "chat.editMessage",
+    APPEND_MESSAGE_ITEM: "chat.appendMessageItem",
+    UPDATE_MESSAGE_ITEM: "chat.updateMessageItem",
+    DELETE_MESSAGE_ITEM: "chat.deleteMessageItem",
     CREATE_ROOM: "chat.createRoom",
     CREATE_CONVERSATION: "chat.createConversation",
+    LIST_CONVERSATIONS: "chat.listConversations",
     MANAGE_ROOM_MEMBER: "chat.manageRoomMember",
 } as const;
 

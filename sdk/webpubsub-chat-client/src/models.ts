@@ -104,6 +104,22 @@ export interface ChatConversation {
   conversationId?: string | null;
 }
 
+/** A conversation returned by a room-scoped listing. */
+export interface ConversationInfo {
+  /** Service-assigned conversation identity. */
+  conversationId: string;
+  /** The room containing this conversation. */
+  parentRoom: string;
+  /** The topic within the room, when supplied. */
+  topicId?: string | null;
+  /** Included when requireTitle is true. */
+  title?: string | null;
+  /** Included when requireProperties is true; currently always null. */
+  properties?: null;
+  /** Included when requested; approximate, possibly lagging, or null when unavailable. */
+  approximateMessageTimestamp?: string | null;
+}
+
 /** Result of creating a conversation and the resulting canonical room version. */
 export interface CreateConversationResult {
   /** The service-assigned room, topic and conversation IDs. */
@@ -133,6 +149,70 @@ export interface EditMessageRequest {
 /** Version produced by a successful message edit. */
 export interface EditMessageResult {
   /** Updated message etag; may become stale after a subsequent update. */
+  etag: string;
+}
+
+/** Appends one item using the exact current message version. */
+export interface AppendMessageItemRequest {
+  /** The conversation containing the message. */
+  conversation: ChatConversation;
+  /** The message to append to. */
+  messageId: string;
+  /** Exact current message version; stale values and the wildcard are rejected. */
+  etag: string;
+  /** Type of the inline or referenced content. */
+  type: "Text" | "Binary";
+  /** Whether inline content is externalized as an attachment. */
+  isAttachment: boolean;
+  /** Exactly one of text, binary or an existing reference. */
+  content: MessageContentItemContentOrReference;
+  /** Optional item metadata. */
+  metadata?: MessageContentItemMetadata | null;
+}
+
+/** Position and message version produced by a successful append. */
+export interface AppendMessageItemResult {
+  /** Zero-based index of the appended item. */
+  itemIndex: number;
+  /** Updated message version; may become stale after a subsequent update. */
+  etag: string;
+}
+
+/** Replaces one complete item using the exact current message version. */
+export interface UpdateMessageItemRequest {
+  /** The conversation containing the message. */
+  conversation: ChatConversation;
+  /** The message to update. */
+  messageId: string;
+  /** Zero-based item index; top-level text or binary is treated as item 0. */
+  itemIndex: number;
+  /** Complete replacement item. */
+  item: MessageContentItem;
+  /** Exact current message version; stale values and the wildcard are rejected. */
+  etag: string;
+}
+
+/** Version produced by a successful item replacement. */
+export interface UpdateMessageItemResult {
+  /** Updated message version; may become stale after a subsequent update. */
+  etag: string;
+}
+
+/** Removes one item using the exact current message version. */
+export interface DeleteMessageItemRequest {
+  /** The conversation containing the message. */
+  conversation: ChatConversation;
+  /** The message to update. */
+  messageId: string;
+  /** Zero-based index to remove; later items shift one position earlier. */
+  itemIndex: number;
+  /** Exact current message version; stale values and the wildcard are rejected. */
+  etag: string;
+}
+
+/** Version produced by a successful item deletion. */
+export interface DeleteMessageItemResult {
+  /** Updated message version; may become stale after a subsequent update. */
   etag: string;
 }
 
@@ -190,6 +270,24 @@ export interface RoomDetail extends RoomInfo {
    * `undefined` otherwise.
    */
   members?: string[];
+}
+
+/** Conditional update of a room's canonical title and properties. */
+export interface UpdateRoomPropertiesRequest {
+  /** The room to update. */
+  roomId: string;
+  /** Exact current room version; stale values and the wildcard are rejected. */
+  etag: string;
+  /** Omit or pass null to preserve the title; an empty string clears it. */
+  title?: string | null;
+  /** Complete replacement object; omit to preserve, or pass null to clear. */
+  properties?: Record<string, unknown> | null;
+}
+
+/** Room version produced by a successful conditional update, including a no-op. */
+export interface UpdateRoomPropertiesResult {
+  /** Resulting room version; may become stale after a subsequent room change. */
+  etag: string;
 }
 
 /** Canonical room snapshot fetched explicitly for version recovery. */

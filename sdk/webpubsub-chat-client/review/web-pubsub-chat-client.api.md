@@ -33,13 +33,36 @@ export class AgUiMessageCodec implements MessageCodec {
 }
 
 // @public
+export interface AppendMessageItemOptions extends OperationOptions {
+}
+
+// @public
+export interface AppendMessageItemRequest {
+    content: MessageContentItemContentOrReference;
+    conversation: ChatConversation;
+    etag: string;
+    isAttachment: boolean;
+    messageId: string;
+    metadata?: MessageContentItemMetadata | null;
+    type: "Text" | "Binary";
+}
+
+// @public
+export interface AppendMessageItemResult {
+    etag: string;
+    itemIndex: number;
+}
+
+// @public
 export class ChatClient {
     constructor(credential: WebPubSubClientCredential, codecs?: readonly MessageCodec[]);
     addCodec(codec: MessageCodec): void;
     addUserToRoom(roomId: string, userId: string, options?: AddUserToRoomOptions): Promise<void>;
+    appendMessageItem(request: AppendMessageItemRequest, options?: AppendMessageItemOptions): Promise<AppendMessageItemResult>;
     clearCodec(): void;
     createConversation(roomId: string, options?: CreateConversationOptions): Promise<CreateConversationResult>;
     createRoom(title?: string, members?: string[], options?: CreateRoomOptions): Promise<RoomDetail>;
+    deleteMessageItem(request: DeleteMessageItemRequest, options?: DeleteMessageItemOptions): Promise<DeleteMessageItemResult>;
     dereference(request: DereferenceRequest, options?: DereferenceOptions): Promise<DereferenceResult>;
     editMessage(request: EditMessageRequest, options?: EditMessageOptions): Promise<EditMessageResult>;
     getCurrentUserProperties(options?: GetCurrentUserPropertiesOptions): Promise<UserProperties>;
@@ -51,6 +74,7 @@ export class ChatClient {
     hasJoinedRoom(roomId: string): boolean;
     leaveRoom(roomId: string, options?: LeaveRoomOptions): Promise<void>;
     listConversationMessages(conversation: ChatConversation, options?: ListConversationMessagesOptions): PagedAsyncIterableIterator<ChatMessage>;
+    listConversations(parentRoom: string, options?: ListConversationsOptions): Promise<ConversationInfo[]>;
     listRoomMessages(roomId: string, options?: ListRoomMessagesOptions): PagedAsyncIterableIterator<ChatMessage>;
     off(event: "started", listener: (e: OnStartedArgs) => void): void;
     off(event: "stopped", listener: (e: OnStoppedArgs) => void): void;
@@ -91,6 +115,8 @@ export class ChatClient {
     stop(): Promise<void>;
     subscribeUserStatus(userId: string, options?: SubscribeUserStatusOptions): Promise<void>;
     unsubscribeUserStatus(userId: string, options?: UnsubscribeUserStatusOptions): Promise<void>;
+    updateMessageItem(request: UpdateMessageItemRequest, options?: UpdateMessageItemOptions): Promise<UpdateMessageItemResult>;
+    updateRoomProperties(request: UpdateRoomPropertiesRequest, options?: UpdateRoomPropertiesOptions): Promise<UpdateRoomPropertiesResult>;
     get userId(): string;
 }
 
@@ -125,6 +151,16 @@ export interface ContentItemReference {
 }
 
 // @public
+export interface ConversationInfo {
+    approximateMessageTimestamp?: string | null;
+    conversationId: string;
+    parentRoom: string;
+    properties?: null;
+    title?: string | null;
+    topicId?: string | null;
+}
+
+// @public
 export interface CreateConversationOptions extends OperationOptions {
     title?: string | null;
 }
@@ -147,6 +183,23 @@ export interface DecodedMessage {
     // (undocumented)
     readonly codecKind: string;
     readonly delta: unknown;
+}
+
+// @public
+export interface DeleteMessageItemOptions extends OperationOptions {
+}
+
+// @public
+export interface DeleteMessageItemRequest {
+    conversation: ChatConversation;
+    etag: string;
+    itemIndex: number;
+    messageId: string;
+}
+
+// @public
+export interface DeleteMessageItemResult {
+    etag: string;
 }
 
 // @public
@@ -232,6 +285,13 @@ export interface ListConversationMessagesOptions extends OperationOptions {
     endId?: string;
     maxPageSize?: number;
     startId?: string;
+}
+
+// @public
+export interface ListConversationsOptions extends OperationOptions {
+    requireApproximateMessageTimestamp?: boolean;
+    requireProperties?: boolean;
+    requireTitle?: boolean;
 }
 
 // @public
@@ -486,6 +546,41 @@ export interface SubscribeUserStatusOptions extends OperationOptions {
 
 // @public
 export interface UnsubscribeUserStatusOptions extends OperationOptions {
+}
+
+// @public
+export interface UpdateMessageItemOptions extends OperationOptions {
+}
+
+// @public
+export interface UpdateMessageItemRequest {
+    conversation: ChatConversation;
+    etag: string;
+    item: MessageContentItem;
+    itemIndex: number;
+    messageId: string;
+}
+
+// @public
+export interface UpdateMessageItemResult {
+    etag: string;
+}
+
+// @public
+export interface UpdateRoomPropertiesOptions extends OperationOptions {
+}
+
+// @public
+export interface UpdateRoomPropertiesRequest {
+    etag: string;
+    properties?: Record<string, unknown> | null;
+    roomId: string;
+    title?: string | null;
+}
+
+// @public
+export interface UpdateRoomPropertiesResult {
+    etag: string;
 }
 
 // @public

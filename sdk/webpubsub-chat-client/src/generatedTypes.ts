@@ -75,7 +75,8 @@ export interface components {
         };
         /**
          * @description Canonical room snapshot after a chat property write or REST replacement,
-         *     sent to all room connections including the caller. Not a patch.
+         *     chat updates exclude only the calling connection; REST updates include
+         *     all room connections. Not a patch.
          *     ETags are opaque and notifications can arrive out of order. Reload
          *     after an error because a notification failure may follow a committed write.
          */
@@ -127,6 +128,11 @@ export interface components {
             notificationType?: "RoomJoined";
             body?: components["schemas"]["NewRoomNotificationBody"];
         };
+        /**
+         * @description Complete committed message snapshot. Successful REST message PATCH also
+         *     broadcasts MessageUpdated to all room connections, with the same etag
+         *     as the REST response. Rejected writes do not broadcast.
+         */
         UpdateMessageNotificationBody: {
             conversation: components["schemas"]["ChatConversation"];
             message: components["schemas"]["MessageInfo"];
@@ -186,6 +192,12 @@ export interface components {
             notificationType?: "RoomMemberLeft";
             body?: components["schemas"]["MemberLeftNotificationBody"];
         };
+        /**
+         * @description Sent when removed, voluntarily leaving, or while the room is being
+         *     deleted. Deletion delivery is best effort and may precede cleanup or
+         *     be duplicated on retry. Refresh rooms on reconnect and distinguish a
+         *     recreated room by roomId and defaultConversationId.
+         */
         RoomLeftNotificationBody: {
             roomId: string;
             title: string;
@@ -205,6 +217,12 @@ export interface components {
             notificationType?: "RoomClosed";
             body?: components["schemas"]["RoomClosedNotificationBody"];
         };
+        /**
+         * @description Sent to all room connections after a successful REST message deletion.
+         *     Failed deletes do not broadcast. Remove this message from local
+         *     conversation state; ignore it if already absent. DeleteMessageItem
+         *     removes only an item and sends MessageUpdated, not MessageDeleted.
+         */
         MessageDeletedNotificationBody: {
             conversation: components["schemas"]["ChatConversation"];
             messageId: string;
@@ -345,7 +363,8 @@ export interface components {
          *     A stale value, wildcard or concurrent change returns RoomETagMismatch
          *     without overwriting the room. No-op updates still validate etag and
          *     return the unchanged version. Successful writes send RoomUpdated to all
-         *     room connections including the caller; no-ops and rejections do not.
+         *     room connections except the caller, which receives the invocation
+         *     result; no-ops and rejections do not.
          */
         UpdateRoomPropertiesRequest: {
             roomId: string;
@@ -498,7 +517,8 @@ export interface components {
             replyTo?: string | null;
             /**
              * @description Existing user IDs matching the .NET pattern
-             *     ^[^\p{Cc}\/\\#?:;]{1,64}$. Agent mentions have additional validation.
+             *     ^(?!\.{1,2}\z)[^\s\p{Cc}\/\\#?:;]{1,64}\z.
+             *     Whitespace and the IDs . and .. are forbidden. Agent mentions have additional validation.
              */
             mentions?: string[] | null;
             metadata?: components["schemas"]["MessageMetadata"];
@@ -508,7 +528,8 @@ export interface components {
             replyTo?: string | null;
             /**
              * @description Existing user IDs matching the .NET pattern
-             *     ^[^\p{Cc}\/\\#?:;]{1,64}$. Agent mentions have additional validation.
+             *     ^(?!\.{1,2}\z)[^\s\p{Cc}\/\\#?:;]{1,64}\z.
+             *     Whitespace and the IDs . and .. are forbidden. Agent mentions have additional validation.
              */
             mentions?: string[] | null;
             metadata?: components["schemas"]["MessageMetadata"];
@@ -537,21 +558,51 @@ export interface components {
          * @description Appends one item, preserving existing order and message-level fields.
          *     Top-level text or binary is first preserved as item 0. Requires the
          *     message author, current room membership and room.publish_message.
-         *     No client etag is required; a concurrent storage modification returns
-         *     MessageETagMismatch. The item must contain exactly one of text, binary
+         *     The exact current etag is required; stale values, wildcard or a
+         *     concurrent modification return MessageETagMismatch without updating
+         *     the message. The item must contain exactly one of text, binary
          *     or reference, and inline content must match type. Metadata, attachment
          *     externalization and inclusive storage limits follow SendMessage and
          *     EditMessage. References may only reuse a reference in the original
          *     message, with case-insensitive storage type and exact URI comparison.
          *     New attachments must be inline. Success sends the complete message and
-         *     new etag in MessageUpdated, including to the calling connection, without
+         *     new etag in the response and MessageUpdated, including to the calling connection, without
          *     triggering an Agent request. Reload after an error before retrying to
          *     avoid duplicate appends; attachment staging follows EditMessage.
          */
-        AppendMessageContentItem: components["schemas"]["SingleMessage"] & components["schemas"]["ContentItem"];
+        AppendMessageContentItem: components["schemas"]["SingleMessage"] & components["schemas"]["ContentItem"] & {
+            etag: string;
+        };
         AppendMessageItemResponse: {
             /** @description Zero-based position of the appended item. */
             itemIndex: number;
+            /** @description New message version, usable for a later append or edit. */
+            etag: string;
+        };
+        /**
+         * @description Replaces the complete item at itemIndex, preserving other items and
+         *     message-level fields. Top-level text or binary is treated as item 0.
+         *     Requires the exact current etag; stale values, wildcard or concurrent
+         *     changes return MessageETagMismatch. Out-of-range indices return
+         *     InvalidRequest. Permissions, references, attachment handling and
+         *     MessageUpdated delivery follow AppendMessageItem.
+         */
+        UpdateMessageContentItem: components["schemas"]["SingleMessage"] & {
+            itemIndex: number;
+            item: components["schemas"]["ContentItem"];
+            etag: string;
+        };
+        /**
+         * @description Removes the item at itemIndex and shifts later items one position
+         *     earlier. Requires the exact current etag; stale values, wildcard or
+         *     concurrent changes return MessageETagMismatch. An out-of-range index
+         *     or deletion of the last item returns InvalidRequest. Uses the same
+         *     author/membership/permission checks and MessageUpdated delivery as
+         *     AppendMessageItem. Does not delete the underlying attachment.
+         */
+        DeleteMessageContentItem: components["schemas"]["SingleMessage"] & {
+            itemIndex: number;
+            etag: string;
         };
         /**
          * @description Replaces the caller's complete reaction set. An empty array clears it.
@@ -570,11 +621,78 @@ export interface components {
             type: "Text" | "Binary";
             reference: components["schemas"]["ContentItemReference"];
         };
+        /**
+         * @description Table attachments return inline text or base64 binary. Planned Blob
+         *     support returns downloadUri and expiresAt for the exact recorded Blob
+         *     version, with no fallback to the current version. Removing the item or
+         *     revoking access prevents new URLs, but issued SAS URLs remain valid
+         *     until expiry. Blob support is not an implemented Table capability.
+         */
         DereferenceResult: {
             text?: string | null;
             /** Format: byte */
             binary?: string | null;
+            /** @description Planned HTTPS-only, read-only, version-pinned Blob SAS; download via GET. */
             downloadUri?: string | null;
+            /**
+             * Format: date-time
+             * @description Planned UTC expiry, present only with downloadUri.
+             */
+            expiresAt?: string;
+        };
+        /**
+         * @description Planned Blob upload reservation. Requires current membership and
+         *     room.publish_message. The server chooses a Blob name scoped to the
+         *     caller, hub and conversation. Proposed inclusive limit is 16 MiB.
+         */
+        MakeReferenceRequest: components["schemas"]["SingleConversation"] & {
+            /**
+             * Format: int64
+             * @description Expected payload byte length; not base64 length.
+             */
+            size: number;
+            /** @description Display name, not a storage path. */
+            fileName?: string | null;
+            contentType?: string | null;
+        };
+        /**
+         * @description Planned opaque upload reference, not a final message reference.
+         *     uploadUri is a short-lived HTTPS-only single-object upload SAS without
+         *     read/list/delete rights. Do not log SAS URLs. Upload raw bytes with a
+         *     single Put Blob and x-ms-blob-type BlockBlob; retain x-ms-version-id.
+         */
+        MakeReferenceResponse: {
+            /** @enum {string} */
+            storageType: "Blob";
+            uri: string;
+            uploadUri: string;
+            /** Format: date-time */
+            expiresAt: string;
+        };
+        /**
+         * @description Planned completion. Rechecks membership, publish permission and upload
+         *     ownership. Validates the exact version's existence and stored size at
+         *     the server-resolved reservation location. No latest-version fallback
+         *     or copying. First completion wins; same-version retries return the
+         *     same final reference while retained and authorized, even after SAS
+         *     expiry. Different versions conflict. New completion fails on expiry,
+         *     missing version or invalid size. Completion does not publish or grant reads.
+         */
+        CompleteAttachmentUploadRequest: components["schemas"]["SingleConversation"] & {
+            reference: components["schemas"]["ContentItemReference"];
+            /** @description Exact upload x-ms-version-id, not a Blob or message etag. */
+            versionId: string;
+        };
+        /**
+         * @description Planned distinct final reference for SendMessage; no SAS or Azure
+         *     storage locator. Only SendMessage may introduce a Blob attachment in
+         *     the first release. Publishing binds the final reference to one message.
+         *     Pending, expired, unknown, out-of-scope or references bound to another
+         *     message are rejected. Edit/append/update may only reuse an existing
+         *     reference in that same message. Uncertain writes retain the binding.
+         */
+        CompleteAttachmentUploadResponse: {
+            reference: components["schemas"]["ContentItemReference"];
         };
         /**
          * @description Append data to the item identified by itemId within this message
@@ -593,7 +711,22 @@ export interface components {
             /** Format: int64 */
             size?: number;
         };
-        /** @description Identifies a successfully persisted message snapshot. */
+        /**
+         * @description Identifies a persisted message snapshot covering all preceding item
+         *     updates. The service checks every 10 seconds while the Agent runs,
+         *     including before the first item. If no item changed, it may repeat the
+         *     same checkpoint without rewriting storage. Changed items must be saved
+         *     before notification; a failed save does not replay an older checkpoint
+         *     after newer items.
+         *     Recovery without a baseline: ignore items until the first checkpoint,
+         *     but handle Close and endOfStream. Fetch the persisted message using
+         *     conversation/messageId and buffer only subsequent items on that stream.
+         *     If the fetched etag matches, install it as baseline and apply buffered
+         *     updates in stream order. Never apply across a stream sequence gap;
+         *     recover from a later checkpoint instead. If etags differ, discard the
+         *     buffered updates. Use a fetched final message (no streamId) directly;
+         *     otherwise wait for a later checkpoint and buffer only following items.
+         */
         MessageCheckPoint: components["schemas"]["SingleMessage"] & {
             itemIndex?: number | null;
             etag: string;
@@ -759,9 +892,15 @@ export type CreateMessage = Schemas["CreateMessage"];
 export type EditMessageRequest = Schemas["EditMessageRequest"];
 export type AppendMessageContentItem = Schemas["AppendMessageContentItem"];
 export type AppendMessageItemResponse = Schemas["AppendMessageItemResponse"];
+export type UpdateMessageContentItem = Schemas["UpdateMessageContentItem"];
+export type DeleteMessageContentItem = Schemas["DeleteMessageContentItem"];
 export type ReactToMessageOptions = Schemas["ReactToMessageOptions"];
 export type DereferenceRequest = Schemas["DereferenceRequest"];
 export type DereferenceResult = Schemas["DereferenceResult"];
+export type MakeReferenceRequest = Schemas["MakeReferenceRequest"];
+export type MakeReferenceResponse = Schemas["MakeReferenceResponse"];
+export type CompleteAttachmentUploadRequest = Schemas["CompleteAttachmentUploadRequest"];
+export type CompleteAttachmentUploadResponse = Schemas["CompleteAttachmentUploadResponse"];
 export type AgentMessageItem = Schemas["AgentMessageItem"];
 export type MessageCheckPoint = Schemas["MessageCheckPoint"];
 export type CloseMessage = Schemas["CloseMessage"];

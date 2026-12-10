@@ -68,6 +68,16 @@ import type {
   RemoveUserFromRoomOptions,
 } from "./options.js";
 import type { AgentMessageReceiver } from "./agentMessageReceiver.js";
+import type { ConversationInfo } from "./models.js";
+import type { ListConversationsOptions } from "./options.js";
+import type {
+  AppendMessageItemRequest, AppendMessageItemResult,
+  UpdateMessageItemRequest, UpdateMessageItemResult,
+  DeleteMessageItemRequest, DeleteMessageItemResult,
+  UpdateRoomPropertiesRequest, UpdateRoomPropertiesResult,
+} from "./models.js";
+import type { UpdateRoomPropertiesOptions } from "./options.js";
+import type { AppendMessageItemOptions, UpdateMessageItemOptions, DeleteMessageItemOptions } from "./options.js";
 import { AgUiMessageCodec } from "./agUiCodec.js";
 import type { MessageCodec } from "./messageCodec.js";
 import { ReceiverFactory } from "./receiverFactory.js";
@@ -808,6 +818,112 @@ class ChatClient {
     return { etag: response.etag };
   }
 
+  /**
+   * Append one item to an authored message using its exact current etag.
+   *
+   * Top-level text or binary becomes item 0 before appending. New attachments
+   * must be inline; references may only reuse those in the original message.
+   * The service sends the complete snapshot through `"message-updated"`,
+   * including to this connection; no local echo is synthesized.
+   * After an error, reload before retrying to avoid duplicate appends.
+   *
+   * @param request - Message identity, current etag and the item fields.
+   * @param options - Optional cancellation token.
+   * @returns The appended item's zero-based index and new message etag.
+   */
+  public async appendMessageItem(
+    request: AppendMessageItemRequest,
+    options?: AppendMessageItemOptions,
+  ): Promise<AppendMessageItemResult> {
+    this.ensureStarted();
+    const response = await this.invokeWithReturnType<AppendMessageItemResult>(
+      INVOCATION_NAME.APPEND_MESSAGE_ITEM,
+      {
+        conversation: request.conversation,
+        messageId: request.messageId,
+        etag: request.etag,
+        type: request.type,
+        isAttachment: request.isAttachment,
+        content: request.content,
+        ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
+      },
+      "json",
+      options,
+    );
+    if (!response || !Number.isSafeInteger(response.itemIndex) || response.itemIndex < 0
+      || typeof response.etag !== "string" || response.etag.length === 0) {
+      throw new ChatError("AppendMessageItem returned an invalid item index or etag.", ERRORS.InvalidServerResponse);
+    }
+    return { itemIndex: response.itemIndex, etag: response.etag };
+  }
+
+  /**
+   * Replace one complete item in an authored message using its current etag.
+   *
+   * Top-level text or binary is treated as item 0. Other items and message
+   * fields are preserved. Reference reuse and attachment rules follow editing.
+   * The service sends `"message-updated"`; no local echo is synthesized.
+   *
+   * @param request - Message identity, current etag, zero-based index and replacement item.
+   * @param options - Optional cancellation token.
+   * @returns The updated message etag.
+   */
+  public async updateMessageItem(
+    request: UpdateMessageItemRequest,
+    options?: UpdateMessageItemOptions,
+  ): Promise<UpdateMessageItemResult> {
+    this.ensureStarted();
+    const response = await this.invokeWithReturnType<UpdateMessageItemResult>(
+      INVOCATION_NAME.UPDATE_MESSAGE_ITEM,
+      {
+        conversation: request.conversation,
+        messageId: request.messageId,
+        etag: request.etag,
+        itemIndex: request.itemIndex,
+        item: request.item,
+      },
+      "json",
+      options,
+    );
+    if (!response || typeof response.etag !== "string" || response.etag.length === 0) {
+      throw new ChatError("UpdateMessageItem returned an invalid etag.", ERRORS.InvalidServerResponse);
+    }
+    return { etag: response.etag };
+  }
+
+  /**
+   * Remove one item from an authored message using its exact current etag.
+   *
+   * Later items shift earlier; stored attachments are not deleted. An invalid
+   * index or deleting the last item is rejected by the service.
+   * The service sends `"message-updated"`; no local echo is synthesized.
+   *
+   * @param request - Message identity, current etag and zero-based index.
+   * @param options - Optional cancellation token.
+   * @returns The message etag after deletion.
+   */
+  public async deleteMessageItem(
+    request: DeleteMessageItemRequest,
+    options?: DeleteMessageItemOptions,
+  ): Promise<DeleteMessageItemResult> {
+    this.ensureStarted();
+    const response = await this.invokeWithReturnType<DeleteMessageItemResult>(
+      INVOCATION_NAME.DELETE_MESSAGE_ITEM,
+      {
+        conversation: request.conversation,
+        messageId: request.messageId,
+        etag: request.etag,
+        itemIndex: request.itemIndex,
+      },
+      "json",
+      options,
+    );
+    if (!response || typeof response.etag !== "string" || response.etag.length === 0) {
+      throw new ChatError("DeleteMessageItem returned an invalid etag.", ERRORS.InvalidServerResponse);
+    }
+    return { etag: response.etag };
+  }
+
   // Internal: fetch a room's full wire shape (including its conversation id)
   // to populate the local cache. Public reads use getRoomDetail() or refreshRoom().
   private async fetchRoomDetail(roomId: string, options?: GetRoomDetailOptions): Promise<WireRoomInfo> {
@@ -861,6 +977,43 @@ class ChatClient {
       });
     }
     return snapshot;
+  }
+
+  /**
+   * Update a room's canonical title and properties using its exact current etag.
+   *
+   * Requires membership and `room.update_properties`. Properties replace the
+   * whole object, not a shallow merge. Omission preserves a field; null clears
+   * properties but preserves the title. Even a no-op validates the etag.
+   *
+   * The invoking connection receives no RoomUpdated notification. This method
+   * does not change the cache, synthesize events, read back state or retry writes.
+   * Use refreshRoom explicitly to refresh the cache or recover after a conflict.
+   *
+   * @param request - Room identity, current etag and optional replacement fields.
+   * @param options - Optional cancellation token.
+   * @returns The resulting room etag, which may subsequently become stale.
+   */
+  public async updateRoomProperties(
+    request: UpdateRoomPropertiesRequest,
+    options?: UpdateRoomPropertiesOptions,
+  ): Promise<UpdateRoomPropertiesResult> {
+    this.ensureStarted();
+    const response = await this.invokeWithReturnType<UpdateRoomPropertiesResult>(
+      INVOCATION_NAME.UPDATE_ROOM_PROPERTIES,
+      {
+        roomId: request.roomId,
+        etag: request.etag,
+        ...(request.title !== undefined ? { title: request.title } : {}),
+        ...(request.properties !== undefined ? { properties: request.properties } : {}),
+      },
+      "json",
+      options,
+    );
+    if (!response || typeof response.etag !== "string" || response.etag.length === 0) {
+      throw new ChatError("UpdateRoomProperties returned an invalid etag.", ERRORS.InvalidServerResponse);
+    }
+    return { etag: response.etag };
   }
 
   /**
@@ -943,6 +1096,35 @@ class ChatClient {
       throw new ChatError("CreateConversation returned an invalid conversation or room etag.", ERRORS.InvalidServerResponse);
     }
     return { conversation: response.conversation, roomEtag: response.roomEtag };
+  }
+
+  /**
+   * List conversations in one active room where the caller is a member.
+   *
+   * Includes the default and archived conversations, but excludes deleted ones.
+   * Results have no ordering or pagination guarantee and do not update local caches.
+   *
+   * @param parentRoom - Required room ID; validated and authorized by the service.
+   * @param options - Optional field selection flags and cancellation token.
+   * @returns Conversations with the requested optional fields.
+   */
+  public async listConversations(
+    parentRoom: string,
+    options?: ListConversationsOptions,
+  ): Promise<ConversationInfo[]> {
+    this.ensureStarted();
+    return this.invokeWithReturnType<ConversationInfo[]>(
+      INVOCATION_NAME.LIST_CONVERSATIONS,
+      {
+        parentRoom,
+        ...(options?.requireTitle !== undefined ? { requireTitle: options.requireTitle } : {}),
+        ...(options?.requireProperties !== undefined ? { requireProperties: options.requireProperties } : {}),
+        ...(options?.requireApproximateMessageTimestamp !== undefined
+          ? { requireApproximateMessageTimestamp: options.requireApproximateMessageTimestamp } : {}),
+      },
+      "json",
+      options,
+    );
   }
 
   /**
